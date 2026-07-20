@@ -13,6 +13,9 @@ import (
 func (s *Server) ProcessIntentGraph(req *vtt.IntentGraphRequest) (*vtt.IntentGraphResponse, error) {
 	var successMatched bool
 	speechReq := sr.ReqToSpeechRequest(req)
+	// Observe the speaker's face concurrently with speech-to-text so the
+	// current person is known before the LLM request fires (no one-turn lag).
+	go ttr.ObserveFaceBriefly(speechReq.Device)
 	var transcribedText string
 	if !isSti {
 		var err error

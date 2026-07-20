@@ -415,7 +415,20 @@ func AddToRInfo(esn string, id string, ip string) {
 	RecurringInfo = append(RecurringInfo, rinfo)
 }
 
+// RobotGetter, when set, supplies a *vector.Vector for GetRobot.
+// Wired by package robotsession (import cycle: robotsession imports vars).
+// The returned client is session-owned — callers must not Close it.
+var RobotGetter func(esn string) (*vector.Vector, error)
+
+// GetRobot returns a *vector.Vector for esn.
+// Prefer robotsession: when RobotGetter is set, the client is shared from
+// robotsession.Default (session-owned; do not Close).
+// Deprecated fallback: naked vector.New when robotsession is not linked.
 func GetRobot(esn string) (*vector.Vector, error) {
+	if RobotGetter != nil {
+		return RobotGetter(esn)
+	}
+	// Deprecated wrapper for packages that do not import robotsession.
 	var guid string
 	var target string
 	matched := false

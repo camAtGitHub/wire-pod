@@ -378,9 +378,12 @@ func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "success")
 		return
 	case r.URL.Path == "/api-sdk/begin_event_stream":
-		// setup websocket
+		// Secondary stim-only EventStream. stimulation_info is NOT on the session
+		// robot_state stream, so keep a dedicated stream with ConnectionId
+		// wirepod-ui-<esn> (must not steal primary wirepod-<esn>).
 		robots[robotIndex].EventsStreaming = true
 		go func() {
+			connID := "wirepod-ui-" + robotObj.ESN
 			client, err := robot.Conn.EventStream(
 				ctx,
 				&vectorpb.EventRequest{
@@ -389,28 +392,34 @@ func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 							List: []string{"stimulation_info"},
 						},
 					},
-					ConnectionId: "wirepod",
+					ConnectionId: connID,
 				},
 			)
 			if err != nil {
-				fmt.Fprint(w, err.Error())
+				logger.Println("begin_event_stream: " + err.Error())
+				robots[robotIndex].EventsStreaming = false
+				return
 			}
+			robots[robotIndex].EventStreamClient = client
 			for {
-				if robots[robotIndex].EventsStreaming {
-					resp, err := client.Recv()
-					if err != nil {
-						fmt.Fprint(w, err.Error())
-						robots[robotIndex].EventsStreaming = false
-						return
-					}
-					stimInfo := resp.Event.GetStimulationInfo()
-					stimInfoString := fmt.Sprint(stimInfo)
-					if strings.Contains(stimInfoString, "velocity") {
-						// velocity in the string means there is a value
-						robots[robotIndex].StimState = stimInfo.Value
-					}
-				} else {
+				if !robots[robotIndex].EventsStreaming {
 					return
+				}
+				// ctx cancelled by removeRobot tears Recv down.
+				resp, err := client.Recv()
+				if err != nil {
+					logger.Println("begin_event_stream recv: " + err.Error())
+					robots[robotIndex].EventsStreaming = false
+					return
+				}
+				if !robots[robotIndex].EventsStreaming {
+					return
+				}
+				stimInfo := resp.Event.GetStimulationInfo()
+				stimInfoString := fmt.Sprint(stimInfo)
+				if strings.Contains(stimInfoString, "velocity") {
+					// velocity in the string means there is a value
+					robots[robotIndex].StimState = stimInfo.Value
 				}
 			}
 		}()

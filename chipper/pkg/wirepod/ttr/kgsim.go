@@ -18,8 +18,12 @@ import (
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
+	"github.com/kercre123/wire-pod/chipper/pkg/wirepod/robotsession"
 	"github.com/sashabaranov/go-openai"
 )
+
+// kgsimControlTimeout bounds one speak/search BehaviorControl lease (LLM answers can be long).
+const kgsimControlTimeout = 10 * time.Minute
 
 func GetChat(esn string) vars.RememberedChat {
 	for _, chat := range vars.RememberedChats {
@@ -187,53 +191,84 @@ func CreateAIReq(transcribedText, esn string, gpt3tryagain, isKG bool) openai.Ch
 }
 
 func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bool) (string, error) {
-	start := make(chan bool)
-	stop := make(chan bool)
-	stopStop := make(chan bool)
-	kgReadyToAnswer := make(chan bool)
-	kgStopLooping := false
-	ctx := context.Background()
-	matched := false
-	var robot *vector.Vector
-	var guid string
-	var target string
-	for _, bot := range vars.BotInfo.Robots {
-		if esn == bot.Esn {
-			guid = bot.GUID
-			target = bot.IPAddress + ":443"
-			matched = true
-			break
-		}
+	if robotsession.Default == nil {
+		return "", errors.New("robotsession.Default is nil")
 	}
-	if matched {
-		var err error
-		robot, err = vector.New(vector.WithSerialNo(esn), vector.WithToken(guid), vector.WithTarget(target))
-		if err != nil {
-			return err.Error(), err
-		}
-	}
-	_, err := robot.Conn.BatteryState(context.Background(), &vectorpb.BatteryStateRequest{})
+	baseCtx := context.Background()
+	sess, err := robotsession.Default.Get(baseCtx, esn)
 	if err != nil {
 		return "", err
 	}
+	// Shared session: do not Close after this query.
+	_ = sess.StartStateStream(context.Background())
+
+	stop := make(chan bool, 1)
+	stopStop := make(chan bool, 1)
+	kgReadyToAnswer := make(chan bool, 1)
+	kgStopLooping := false
+
+	// Parent cancel for BehaviorControl lease (interrupt + normal completion).
+	controlParent, controlCancel := context.WithCancel(baseCtx)
+	defer controlCancel()
+
+	// isKG: hold one WithControl lease for searching anims + speak (start after grant).
+	// !isKG: control starts only after first LLM content (below).
+	startGranted := make(chan bool, 1)
+	controlDone := make(chan error, 1)
+	var speakRobot *vector.Vector
+	var speakCtx context.Context
+
 	if isKG {
-		BControl(robot, ctx, start, stop)
 		go func() {
-			for {
-				if kgStopLooping {
-					kgReadyToAnswer <- true
-					break
-				}
-				robot.Conn.PlayAnimation(ctx, &vectorpb.PlayAnimationRequest{
-					Animation: &vectorpb.Animation{
-						Name: "anim_knowledgegraph_searching_01",
-					},
-					Loops: 1,
+			controlDone <- sess.WithControl(controlParent, robotsession.ControlOptions{Timeout: kgsimControlTimeout},
+				func(ctx context.Context, v *vector.Vector) error {
+					speakRobot = v
+					speakCtx = ctx
+					// Searching animation until ready to answer.
+					searchDone := make(chan struct{})
+					go func() {
+						defer close(searchDone)
+						for {
+							if kgStopLooping {
+								select {
+								case kgReadyToAnswer <- true:
+								default:
+								}
+								return
+							}
+							select {
+							case <-ctx.Done():
+								return
+							default:
+							}
+							_, _ = v.Conn.PlayAnimation(ctx, &vectorpb.PlayAnimationRequest{
+								Animation: &vectorpb.Animation{
+									Name: "anim_knowledgegraph_searching_01",
+								},
+								Loops: 1,
+							})
+							time.Sleep(time.Second / 3)
+						}
+					}()
+					select {
+					case startGranted <- true:
+					default:
+					}
+					// Hold lease until control parent cancelled (speak loop finished or interrupt).
+					// Concurrent speak RPCs use speakRobot set below before this signal.
+					<-ctx.Done()
+					<-searchDone
+					return nil
 				})
-				time.Sleep(time.Second / 3)
-			}
 		}()
+		// Wait for BC grant before LLM so searching anims run under control.
+		select {
+		case <-startGranted:
+		case err := <-controlDone:
+			return "", err
+		}
 	}
+
 	var fullRespText string
 	var fullfullRespText string
 	var fullRespSlice []string
@@ -260,7 +295,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 
 	aireq := CreateAIReq(transcribedText, esn, false, isKG)
 
-	stream, err := c.CreateChatCompletionStream(ctx, aireq)
+	stream, err := c.CreateChatCompletionStream(baseCtx, aireq)
 	if err != nil {
 		log.Printf("Error creating chat completion stream: %v", err)
 		if strings.Contains(err.Error(), "does not exist") && vars.APIConfig.Knowledge.Provider == "openai" {
@@ -269,18 +304,20 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 			aireq := CreateAIReq(transcribedText, esn, true, isKG)
 			logger.Println("Falling back to " + aireq.Model)
 			logger.LogUI("Falling back to " + aireq.Model)
-			stream, err = c.CreateChatCompletionStream(ctx, aireq)
+			stream, err = c.CreateChatCompletionStream(baseCtx, aireq)
 			if err != nil {
 				logger.Println("OpenAI still not returning a response even after falling back. Erroring.")
+				controlCancel()
 				return "", err
 			}
 		} else {
 			if isKG {
 				kgStopLooping = true
-				for range kgReadyToAnswer {
-					break
+				select {
+				case <-kgReadyToAnswer:
+				case <-time.After(2 * time.Second):
 				}
-				stop <- true
+				controlCancel()
 				time.Sleep(time.Second / 3)
 				KGSim(esn, "There was an error getting data from the L. L. M.")
 			}
@@ -302,10 +339,11 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 					successIntent <- false
 					if isKG {
 						kgStopLooping = true
-						for range kgReadyToAnswer {
-							break
+						select {
+						case <-kgReadyToAnswer:
+						case <-time.After(2 * time.Second):
 						}
-						stop <- true
+						controlCancel()
 						time.Sleep(time.Second / 3)
 						KGSim(esn, "There was an error getting data from the L. L. M.")
 					}
@@ -389,17 +427,50 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 			}
 			break
 		} else {
+			controlCancel()
 			return "", errors.New("llm returned no response")
 		}
 	}
 	time.Sleep(time.Millisecond * 200)
+
+	// !isKG: take control only for the speak segment.
 	if !isKG {
-		BControl(robot, ctx, start, stop)
+		go func() {
+			controlDone <- sess.WithControl(controlParent, robotsession.ControlOptions{Timeout: kgsimControlTimeout},
+				func(ctx context.Context, v *vector.Vector) error {
+					speakRobot = v
+					speakCtx = ctx
+					select {
+					case startGranted <- true:
+					default:
+					}
+					<-ctx.Done()
+					return nil
+				})
+		}()
+		select {
+		case <-startGranted:
+		case err := <-controlDone:
+			return "", err
+		}
 	}
+
 	interrupted := false
 	go func() {
-		interrupted = InterruptKGSimWhenTouchedOrWaked(robot, stop, stopStop)
+		interrupted = InterruptKGSimWhenTouchedOrWaked(sess, stop, stopStop)
+		if interrupted {
+			controlCancel()
+		}
 	}()
+	// When stop is signaled by interrupt, also cancel control (belt-and-suspenders).
+	go func() {
+		select {
+		case <-stop:
+			controlCancel()
+		case <-controlParent.Done():
+		}
+	}()
+
 	var TTSLoopAnimation string
 	var TTSGetinAnimation string
 	if isKG {
@@ -410,237 +481,195 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 		TTSGetinAnimation = "anim_getin_tts_01"
 	}
 
+	// Wait until We have a robot under control.
+	if speakRobot == nil || speakCtx == nil {
+		controlCancel()
+		return "", errors.New("kgsim: behavior control not granted")
+	}
+	robot := speakRobot
+	ctx := speakCtx
+
 	var stopTTSLoop bool
 	TTSLoopStopped := make(chan bool)
-	for range start {
-		if isKG {
-			kgStopLooping = true
-			for range kgReadyToAnswer {
-				break
-			}
-		} else {
-			time.Sleep(time.Millisecond * 300)
+	if isKG {
+		kgStopLooping = true
+		select {
+		case <-kgReadyToAnswer:
+		case <-time.After(5 * time.Second):
 		}
-		robot.Conn.PlayAnimation(
-			ctx,
-			&vectorpb.PlayAnimationRequest{
-				Animation: &vectorpb.Animation{
-					Name: TTSGetinAnimation,
-				},
-				Loops: 1,
+	} else {
+		time.Sleep(time.Millisecond * 300)
+	}
+	robot.Conn.PlayAnimation(
+		ctx,
+		&vectorpb.PlayAnimationRequest{
+			Animation: &vectorpb.Animation{
+				Name: TTSGetinAnimation,
 			},
-		)
-		if !vars.APIConfig.Knowledge.CommandsEnable {
-			go func() {
-				for {
-					if stopTTSLoop {
-						TTSLoopStopped <- true
-						break
-					}
-					robot.Conn.PlayAnimation(
-						ctx,
-						&vectorpb.PlayAnimationRequest{
-							Animation: &vectorpb.Animation{
-								Name: TTSLoopAnimation,
-							},
-							Loops: 1,
-						},
-					)
-				}
-			}()
-		}
-		var disconnect bool
-		numInResp := 0
-		for {
-			respSlice := fullRespSlice
-			if len(respSlice)-1 < numInResp {
-				if !isDone {
-					logger.Println("Waiting for more content from LLM...")
-					for range speakReady {
-						respSlice = fullRespSlice
-						break
-					}
-				} else {
+			Loops: 1,
+		},
+	)
+	if !vars.APIConfig.Knowledge.CommandsEnable {
+		go func() {
+			for {
+				if stopTTSLoop {
+					TTSLoopStopped <- true
 					break
 				}
+				select {
+				case <-ctx.Done():
+					TTSLoopStopped <- true
+					return
+				default:
+				}
+				robot.Conn.PlayAnimation(
+					ctx,
+					&vectorpb.PlayAnimationRequest{
+						Animation: &vectorpb.Animation{
+							Name: TTSLoopAnimation,
+						},
+						Loops: 1,
+					},
+				)
 			}
-			if interrupted {
+		}()
+	}
+	var disconnect bool
+	numInResp := 0
+	for {
+		respSlice := fullRespSlice
+		if len(respSlice)-1 < numInResp {
+			if !isDone {
+				logger.Println("Waiting for more content from LLM...")
+				select {
+				case <-speakReady:
+					respSlice = fullRespSlice
+				case <-ctx.Done():
+					interrupted = true
+				}
+				if interrupted || ctx.Err() != nil {
+					break
+				}
+			} else {
 				break
 			}
-			logger.Println(respSlice[numInResp])
-			acts := GetActionsFromString(respSlice[numInResp])
-			nChat[len(nChat)-1].Content = fullRespText
-			disconnect = PerformActions(nChat, acts, robot, stopStop)
-			if disconnect {
-				break
-			}
-			numInResp = numInResp + 1
 		}
-		if !vars.APIConfig.Knowledge.CommandsEnable {
-			stopTTSLoop = true
-			for range TTSLoopStopped {
-				break
-			}
+		if interrupted || ctx.Err() != nil {
+			break
 		}
-		time.Sleep(time.Millisecond * 100)
-		// if isKG {
-		// 	robot.Conn.PlayAnimation(
-		// 		ctx,
-		// 		&vectorpb.PlayAnimationRequest{
-		// 			Animation: &vectorpb.Animation{
-		// 				Name: "anim_knowledgegraph_success_01",
-		// 			},
-		// 			Loops: 1,
-		// 		},
-		// 	)
-		// 	time.Sleep(time.Millisecond * 3300)
-		// }
-		if !interrupted {
-			stopStop <- true
-			stop <- true
+		if len(respSlice)-1 < numInResp {
+			continue
 		}
+		logger.Println(respSlice[numInResp])
+		acts := GetActionsFromString(respSlice[numInResp])
+		nChat[len(nChat)-1].Content = fullRespText
+		disconnect = PerformActions(nChat, acts, robot, stopStop)
+		if disconnect {
+			break
+		}
+		numInResp = numInResp + 1
+	}
+	if !vars.APIConfig.Knowledge.CommandsEnable {
+		stopTTSLoop = true
+		select {
+		case <-TTSLoopStopped:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	time.Sleep(time.Millisecond * 100)
+	if !interrupted {
+		select {
+		case stopStop <- true:
+		default:
+		}
+	}
+	// Release BehaviorControl (cancel tears stream; WithControl also sends ControlRelease).
+	controlCancel()
+	select {
+	case <-controlDone:
+	case <-time.After(5 * time.Second):
 	}
 	return "", nil
 }
 
+// KGSim speaks textToSay on the robot via robotsession (async; returns immediately).
+// Uses WithControl — does not dial vector.New or hold a per-query channel.
 func KGSim(esn string, textToSay string) error {
-	ctx := context.Background()
-	matched := false
-	var robot *vector.Vector
-	var guid string
-	var target string
-	for _, bot := range vars.BotInfo.Robots {
-		if esn == bot.Esn {
-			guid = bot.GUID
-			target = bot.IPAddress + ":443"
-			matched = true
-			break
-		}
-	}
-	if matched {
-		var err error
-		robot, err = vector.New(vector.WithSerialNo(esn), vector.WithToken(guid), vector.WithTarget(target))
-		if err != nil {
-			return err
-		}
-	}
-	controlRequest := &vectorpb.BehaviorControlRequest{
-		RequestType: &vectorpb.BehaviorControlRequest_ControlRequest{
-			ControlRequest: &vectorpb.ControlRequest{
-				Priority: vectorpb.ControlRequest_OVERRIDE_BEHAVIORS,
-			},
-		},
+	if robotsession.Default == nil {
+		return errors.New("robotsession.Default is nil")
 	}
 	go func() {
-		start := make(chan bool)
-		stop := make(chan bool)
-
-		go func() {
-			// * begin - modified from official vector-go-sdk
-			r, err := robot.Conn.BehaviorControl(
-				ctx,
-			)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-
-			if err := r.Send(controlRequest); err != nil {
-				log.Println(err)
-				return
-			}
-
-			for {
-				ctrlresp, err := r.Recv()
-				if err != nil {
-					log.Println(err)
-					return
-				}
-				if ctrlresp.GetControlGrantedResponse() != nil {
-					start <- true
-					break
-				}
-			}
-
-			for {
-				select {
-				case <-stop:
-					logger.Println("KGSim: releasing behavior control (interrupt)")
-					if err := r.Send(
-						&vectorpb.BehaviorControlRequest{
-							RequestType: &vectorpb.BehaviorControlRequest_ControlRelease{
-								ControlRelease: &vectorpb.ControlRelease{},
-							},
-						},
-					); err != nil {
-						log.Println(err)
-						return
-					}
-					return
-				default:
-					continue
-				}
-			}
-			// * end - modified from official vector-go-sdk
-		}()
-
-		var stopTTSLoop bool
-		var TTSLoopStopped bool
-		for range start {
-			time.Sleep(time.Millisecond * 300)
-			robot.Conn.PlayAnimation(
-				ctx,
-				&vectorpb.PlayAnimationRequest{
-					Animation: &vectorpb.Animation{
-						Name: "anim_getin_tts_01",
-					},
-					Loops: 1,
-				},
-			)
-			go func() {
-				for {
-					if stopTTSLoop {
-						TTSLoopStopped = true
-						break
-					}
-					robot.Conn.PlayAnimation(
-						ctx,
-						&vectorpb.PlayAnimationRequest{
-							Animation: &vectorpb.Animation{
-								Name: "anim_tts_loop_02",
-							},
-							Loops: 1,
-						},
-					)
-				}
-			}()
-			textToSaySplit := strings.Split(textToSay, ". ")
-			for _, str := range textToSaySplit {
-				_, err := robot.Conn.SayText(
+		ctx, cancel := context.WithTimeout(context.Background(), kgsimControlTimeout)
+		defer cancel()
+		sess, err := robotsession.Default.Get(ctx, esn)
+		if err != nil {
+			logger.Println("KGSim: Get session " + esn + ": " + err.Error())
+			return
+		}
+		err = sess.WithControl(ctx, robotsession.ControlOptions{Timeout: kgsimControlTimeout},
+			func(ctx context.Context, robot *vector.Vector) error {
+				time.Sleep(time.Millisecond * 300)
+				_, _ = robot.Conn.PlayAnimation(
 					ctx,
-					&vectorpb.SayTextRequest{
-						Text:           str + ".",
-						UseVectorVoice: true,
-						DurationScalar: 1.0,
+					&vectorpb.PlayAnimationRequest{
+						Animation: &vectorpb.Animation{
+							Name: "anim_getin_tts_01",
+						},
+						Loops: 1,
 					},
 				)
-				if err != nil {
-					logger.Println("KG SayText error: " + err.Error())
-					stop <- true
-					break
+				var stopTTSLoop bool
+				var TTSLoopStopped bool
+				go func() {
+					for {
+						if stopTTSLoop {
+							TTSLoopStopped = true
+							return
+						}
+						select {
+						case <-ctx.Done():
+							TTSLoopStopped = true
+							return
+						default:
+						}
+						_, _ = robot.Conn.PlayAnimation(
+							ctx,
+							&vectorpb.PlayAnimationRequest{
+								Animation: &vectorpb.Animation{
+									Name: "anim_tts_loop_02",
+								},
+								Loops: 1,
+							},
+						)
+					}
+				}()
+				textToSaySplit := strings.Split(textToSay, ". ")
+				for _, str := range textToSaySplit {
+					_, err := robot.Conn.SayText(
+						ctx,
+						&vectorpb.SayTextRequest{
+							Text:           str + ".",
+							UseVectorVoice: true,
+							DurationScalar: 1.0,
+						},
+					)
+					if err != nil {
+						logger.Println("KG SayText error: " + err.Error())
+						break
+					}
+					if ctx.Err() != nil {
+						break
+					}
 				}
-			}
-			stopTTSLoop = true
-			for {
-				if TTSLoopStopped {
-					break
-				} else {
+				stopTTSLoop = true
+				for i := 0; i < 500 && !TTSLoopStopped; i++ {
 					time.Sleep(time.Millisecond * 10)
 				}
-			}
-			time.Sleep(time.Millisecond * 100)
-			//time.Sleep(time.Millisecond * 3300)
-			stop <- true
+				time.Sleep(time.Millisecond * 100)
+				return nil
+			})
+		if err != nil {
+			logger.Println("KGSim: WithControl " + esn + ": " + err.Error())
 		}
 	}()
 	return nil

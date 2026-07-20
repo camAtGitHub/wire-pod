@@ -13,17 +13,37 @@ import (
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
+	"github.com/kercre123/wire-pod/chipper/pkg/wirepod/robotsession"
 )
 
 var robots []Robot
 var timerStopIndexes []int
 var inhibitCreation bool
 
+// Robot is the sdkapp HTTP façade entry for one connected bot.
+//
+// Option A (RobotSession, preferred):
+//
+//	When robotsession.Default != nil, newRobot uses Default.Get and reuses the
+//	shared Session's *vector.Vector. sdkapp does NOT own that channel.
+//	removeRobot must NOT call Registry.Drop — ttr (kgsim, sensor, ambient) may
+//	still use the same Session. removeRobot only cancels UI-scoped streams/flags
+//	(CamStreaming, EventsStreaming, BcAssumption) and the robot UI context.
+//
+// Fallback (Default nil):
+//
+//	newRobot dials via vector.New as before (commented path for early startup /
+//	tests before TASK-10 wires Default). removeRobot then Close()s that private
+//	Vector so it does not leak.
+//
+// Stim EventStream uses secondary ConnectionId "wirepod-ui-<esn>" (opened on
+// demand in begin_event_stream) so it does not steal primary wirepod-<esn>.
 type Robot struct {
 	ESN               string
 	GUID              string
 	Target            string
 	Vector            *vector.Vector
+	Session           *robotsession.Session // non-nil when obtained via robotsession
 	BcAssumption      bool
 	CamStreaming      bool
 	EventStreamClient vectorpb.ExternalInterface_EventStreamClient
@@ -31,16 +51,63 @@ type Robot struct {
 	StimState         float32
 	ConnTimer         int32
 	Ctx               context.Context
+	cancel            context.CancelFunc // cancels Ctx (UI streams); never Drop session
 }
 
 func newRobot(serial string) (Robot, int, error) {
 	inhibitCreation = true
 	var RobotObj Robot
 
-	// generate context
-	RobotObj.Ctx = context.Background()
+	// UI-scoped context: cancelled in removeRobot to tear down EventStream/BC/cam.
+	// Does not Drop the shared robotsession.
+	ctx, cancel := context.WithCancel(context.Background())
+	RobotObj.Ctx = ctx
+	RobotObj.cancel = cancel
 
-	// find robot info in BotInfo
+	// --- Option A: share process-wide robotsession ---
+	if robotsession.Default != nil {
+		sess, err := robotsession.Default.Get(ctx, serial)
+		if err != nil {
+			cancel()
+			inhibitCreation = false
+			return RobotObj, 0, err
+		}
+		RobotObj.Session = sess
+		RobotObj.ESN = sess.ESN
+		RobotObj.Target = sess.Target
+		for _, bot := range vars.BotInfo.Robots {
+			if strings.EqualFold(serial, bot.Esn) {
+				if bot.GUID == "" {
+					RobotObj.GUID = vars.BotInfo.GlobalGUID
+				} else {
+					RobotObj.GUID = bot.GUID
+				}
+				break
+			}
+		}
+		logger.Println("Connecting to " + serial + " via robotsession (GUID " + RobotObj.GUID + ")")
+		v := sess.Robot()
+		if v == nil {
+			cancel()
+			inhibitCreation = false
+			return RobotObj, 0, fmt.Errorf("robotsession: no vector for %s", sess.ESN)
+		}
+		RobotObj.Vector = v
+		// Stim stream is on-demand (begin_event_stream) with ConnectionId
+		// wirepod-ui-<esn>; do not open a primary-hostile empty-id stream here.
+		RobotObj.CamStreaming = false
+		RobotObj.EventsStreaming = false
+
+		robots = append(robots, RobotObj)
+		robotIndex := len(robots) - 1
+		go connTimer(robotIndex)
+		inhibitCreation = false
+		return RobotObj, robotIndex, nil
+	}
+
+	// --- Fallback: robotsession.Default is nil (registry not wired yet). ---
+	// Prefer Default = NewRegistry() at chipper start (TASK-10). This path
+	// keeps sdkapp usable before that wiring lands.
 	matched := false
 	for _, robot := range vars.BotInfo.Robots {
 		if strings.EqualFold(serial, robot.Esn) {
@@ -48,20 +115,19 @@ func newRobot(serial string) (Robot, int, error) {
 			RobotObj.Target = robot.IPAddress + ":443"
 			matched = true
 			if robot.GUID == "" {
-				robot.GUID = vars.BotInfo.GlobalGUID
 				RobotObj.GUID = vars.BotInfo.GlobalGUID
 			} else {
 				RobotObj.GUID = robot.GUID
 			}
-			logger.Println("Connecting to " + serial + " with GUID " + RobotObj.GUID)
+			logger.Println("Connecting to " + serial + " with GUID " + RobotObj.GUID + " (vector.New fallback; robotsession.Default nil)")
 		}
 	}
 	if !matched {
+		cancel()
 		inhibitCreation = false
 		return RobotObj, 0, fmt.Errorf("error: robot not found in SDK info file")
 	}
 
-	// create Vector instance
 	var err error
 	RobotObj.Vector, err = vector.New(
 		vector.WithTarget(RobotObj.Target),
@@ -69,41 +135,27 @@ func newRobot(serial string) (Robot, int, error) {
 		vector.WithToken(RobotObj.GUID),
 	)
 	if err != nil {
+		cancel()
 		inhibitCreation = false
 		return RobotObj, 0, err
 	}
 
 	// connection check
-	_, err = RobotObj.Vector.Conn.BatteryState(context.Background(), &vectorpb.BatteryStateRequest{})
+	_, err = RobotObj.Vector.Conn.BatteryState(ctx, &vectorpb.BatteryStateRequest{})
 	if err != nil {
+		_ = RobotObj.Vector.Close()
+		RobotObj.Vector = nil
+		cancel()
 		inhibitCreation = false
 		return RobotObj, 0, err
 	}
 
-	// create client for event stream
-	RobotObj.EventStreamClient, err = RobotObj.Vector.Conn.EventStream(
-		RobotObj.Ctx,
-		&vectorpb.EventRequest{
-			ListType: &vectorpb.EventRequest_WhiteList{
-				WhiteList: &vectorpb.FilterList{
-					// this will be used only for stimulation graph for now
-					List: []string{"stimulation_info"},
-				},
-			},
-		},
-	)
-	if err != nil {
-		inhibitCreation = false
-		return RobotObj, 0, err
-	}
+	// Stim EventStream deferred to begin_event_stream (secondary ConnectionId).
 	RobotObj.CamStreaming = false
 	RobotObj.EventsStreaming = false
 
-	// we have confirmed robot connection works, append to list of bots
 	robots = append(robots, RobotObj)
 	robotIndex := len(robots) - 1
-
-	// begin inactivity timer
 	go connTimer(robotIndex)
 
 	inhibitCreation = false
@@ -155,11 +207,17 @@ func connTimer(ind int) {
 			logger.Println("Closing SDK connection for " + robots[ind].ESN + ", source: connTimer")
 			removeRobot(robots[ind].ESN, "connTimer")
 			return
-		}  
+		}
 		robots[ind].ConnTimer = robots[ind].ConnTimer + 1
 	}
 }
 
+// removeRobot tears down the sdkapp UI façade for serial.
+//
+// Session-sharing policy (Option A): never robotsession.Default.Drop from here.
+// Shared sessions remain for ttr/sensor/ambient. Only UI flags and Ctx are
+// cancelled. If this entry used a private vector.New (Default was nil), Close
+// that Vector to avoid channel leaks.
 func removeRobot(serial, source string) {
 	inhibitCreation = true
 	var newRobots []Robot
@@ -170,10 +228,20 @@ func removeRobot(serial, source string) {
 			if source == "server" {
 				timerStopIndexes = append(timerStopIndexes, ind)
 			}
+			// Stop UI streams/flags first so loops exit.
 			robots[ind].CamStreaming = false
 			robots[ind].EventsStreaming = false
 			robots[ind].BcAssumption = false
-			// give time for all of that to stop
+			if robots[ind].cancel != nil {
+				robots[ind].cancel()
+			}
+			// Private dial only: shared Session.Vector must not be Closed here.
+			if robots[ind].Session == nil && robots[ind].Vector != nil {
+				if err := robots[ind].Vector.Close(); err != nil {
+					logger.Println("removeRobot Close " + robots[ind].ESN + ": " + err.Error())
+				}
+			}
+			// give time for UI loops to notice flags / ctx cancel
 			time.Sleep(time.Second * 3)
 		}
 	}

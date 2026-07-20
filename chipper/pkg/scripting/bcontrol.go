@@ -12,6 +12,8 @@ func SetBControlFunctions(L *lua.LState) {
 	start := make(chan bool)
 	stop := make(chan bool)
 	currentlyAssumed := false
+	// bcCancel tears the BehaviorControl stream; ControlRelease alone can leave it open.
+	var bcCancel context.CancelFunc
 	L.SetGlobal("assumeBehaviorControl", L.NewFunction(func(*lua.LState) int {
 		robot := gRfLS(L)
 		priority := vectorpb.ControlRequest_OVERRIDE_BEHAVIORS
@@ -29,9 +31,13 @@ func SetBControlFunctions(L *lua.LState) {
 		}
 		go func() {
 			// * begin - modified from official vector-go-sdk
-			r, err := robot.Conn.BehaviorControl(
-				context.Background(),
-			)
+			// Cancelable BC stream (robotsession-style): defer cancel always tears
+			// the robot-side stream even if ControlRelease fails.
+			bcCtx, cancel := context.WithCancel(context.Background())
+			bcCancel = cancel
+			defer cancel()
+
+			r, err := robot.Conn.BehaviorControl(bcCtx)
 			if err != nil {
 				logger.Println(err)
 				return
@@ -54,23 +60,20 @@ func SetBControlFunctions(L *lua.LState) {
 				}
 			}
 
-			for {
-				select {
-				case <-stop:
-					if err := r.Send(
-						&vectorpb.BehaviorControlRequest{
-							RequestType: &vectorpb.BehaviorControlRequest_ControlRelease{
-								ControlRelease: &vectorpb.ControlRelease{},
-							},
+			// Hold until release; no busy-wait. cancel tears the stream.
+			select {
+			case <-stop:
+				if err := r.Send(
+					&vectorpb.BehaviorControlRequest{
+						RequestType: &vectorpb.BehaviorControlRequest_ControlRelease{
+							ControlRelease: &vectorpb.ControlRelease{},
 						},
-					); err != nil {
-						logger.Println(err)
-						return
-					}
-					return
-				default:
-					continue
+					},
+				); err != nil {
+					logger.Println(err)
 				}
+				cancel()
+			case <-bcCtx.Done():
 			}
 			// * end - modified from official vector-go-sdk
 		}()
@@ -82,7 +85,16 @@ func SetBControlFunctions(L *lua.LState) {
 	}))
 	L.SetGlobal("releaseBehaviorControl", L.NewFunction(func(*lua.LState) int {
 		if currentlyAssumed {
-			stop <- true
+			// Signal the hold goroutine (best-effort ControlRelease) and cancel
+			// the BC stream context so the robot-side stream always tears down.
+			select {
+			case stop <- true:
+			default:
+			}
+			if bcCancel != nil {
+				bcCancel()
+				bcCancel = nil
+			}
 			currentlyAssumed = false
 			return 0
 		}
