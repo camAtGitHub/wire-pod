@@ -1,12 +1,16 @@
 package initwirepod
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
+	"syscall"
+	"time"
 
 	chipperpb "github.com/digital-dream-labs/api/go/chipperpb"
 	"github.com/digital-dream-labs/api/go/jdocspb"
@@ -20,7 +24,9 @@ import (
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
 	wpweb "github.com/kercre123/wire-pod/chipper/pkg/wirepod/config-ws"
 	wp "github.com/kercre123/wire-pod/chipper/pkg/wirepod/preqs"
+	"github.com/kercre123/wire-pod/chipper/pkg/wirepod/robotsession"
 	sdkWeb "github.com/kercre123/wire-pod/chipper/pkg/wirepod/sdkapp"
+	ttr "github.com/kercre123/wire-pod/chipper/pkg/wirepod/ttr"
 	"github.com/soheilhy/cmux"
 
 	//	grpclog "github.com/digital-dream-labs/hugh/grpc/interceptors/logger"
@@ -80,11 +86,69 @@ func grpcServe(l net.Listener, p *wp.Server) error {
 	return srv.Transport().Serve(l)
 }
 
+// ensureRobotSessionRegistry makes robotsession.Default available early
+// (after BotInfo load via vars.Init). Does not overwrite an existing registry
+// (e.g. lazy-created by RobotGetter before this runs).
+func ensureRobotSessionRegistry() {
+	if robotsession.Default == nil {
+		robotsession.Default = robotsession.NewRegistry()
+		logger.Println("robotsession: Default registry created at chipper start")
+	}
+}
+
+// dropAllRobotSessions closes every shared Vector session (clean exit / SIGTERM).
+func dropAllRobotSessions() {
+	if robotsession.Default != nil {
+		logger.Println("robotsession: DropAll")
+		robotsession.Default.DropAll()
+	}
+}
+
+// warmRobotStateStreams optionally dials each enrolled robot and starts the
+// long robot_state stream early so sensor/ambient/voice share a ready session.
+// Safe when BotInfo is empty; StartStateStream is idempotent.
+func warmRobotStateStreams() {
+	for _, bot := range vars.BotInfo.Robots {
+		esn := bot.Esn
+		go func(esn string) {
+			if robotsession.Default == nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			sess, err := robotsession.Default.Get(ctx, esn)
+			if err != nil {
+				logger.Println("robotsession: warm Get " + esn + ": " + err.Error())
+				return
+			}
+			if err := sess.StartStateStream(context.Background()); err != nil {
+				logger.Println("robotsession: warm StartStateStream " + esn + ": " + err.Error())
+			}
+		}(esn)
+	}
+}
+
+// watchShutdownSignals closes robot sessions on SIGTERM/SIGINT so gRPC
+// channels are torn down cleanly before process exit (supervisor bounce).
+func watchShutdownSignals() {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		logger.Println("Received " + sig.String() + "; closing robot sessions")
+		dropAllRobotSessions()
+		StopServer()
+	}()
+}
+
 func BeginWirepodSpecific(sttInitFunc func() error, sttHandlerFunc interface{}, voiceProcessorName string) error {
 	logger.Init()
 
 	// begin wirepod stuff
 	vars.Init()
+	// Robot session registry: early, before bot loops / SDK web / voice paths.
+	// Must not replace an existing Default (lazy RobotGetter may have created it).
+	ensureRobotSessionRegistry()
 	var err error
 	voiceProcessor, err = wp.New(sttInitFunc, sttHandlerFunc, voiceProcessorName)
 	wpweb.SttInitFunc = sttInitFunc
@@ -101,6 +165,7 @@ func StartFromProgramInit(sttInitFunc func() error, sttHandlerFunc interface{}, 
 		os.Setenv("DEBUG_LOGGING", "true")
 		os.Setenv("STT_SERVICE", "vosk")
 	}
+	watchShutdownSignals()
 	err := BeginWirepodSpecific(sttInitFunc, sttHandlerFunc, voiceProcessorName)
 	if err != nil {
 		logger.Println("\033[33m\033[1mWire-pod is not setup. Use the webserver at port 8080 to set up wire-pod.\033[0m")
@@ -128,6 +193,7 @@ func RestartServer() {
 }
 
 func StopServer() {
+	dropAllRobotSessions()
 	if chipperServing {
 		serverOne.Close()
 		serverTwo.Close()
@@ -215,6 +281,18 @@ func StartChipper() {
 
 	fmt.Println("\033[33m\033[1mwire-pod started successfully!\033[0m")
 
+	// Ensure registry exists even if StartChipper was invoked without
+	// BeginWirepodSpecific (e.g. RestartServer after partial setup).
+	ensureRobotSessionRegistry()
+	// Optional warm-start: dial + StartStateStream per BotInfo robot.
+	// Sensor/ambient/behavior-tick also start streams; StartStateStream is idempotent.
+	go warmRobotStateStreams()
+
+	go ttr.StartAmbientLoop()
+	go ttr.StartBehaviorTickLoop()
+
+	go ttr.StartSensorReactionsForAllBots()
+
 	chipperServing = true
 	if vars.APIConfig.Server.EPConfig && os.Getenv("NO8084") != "true" {
 		if runtime.GOOS != "android" {
@@ -223,9 +301,11 @@ func StartChipper() {
 		serverTwo.Serve()
 		logger.Println("Stopping chipper server")
 		chipperServing = false
+		dropAllRobotSessions()
 	} else {
 		serverOne.Serve()
 		logger.Println("Stopping chipper server")
 		chipperServing = false
+		dropAllRobotSessions()
 	}
 }
