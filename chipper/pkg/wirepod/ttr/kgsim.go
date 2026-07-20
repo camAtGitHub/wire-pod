@@ -8,6 +8,7 @@ import (
 	"log"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -203,9 +204,16 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 	_ = sess.StartStateStream(context.Background())
 
 	stop := make(chan bool, 1)
+	// stopStop: single consumer = InterruptKGSimWhenTouchedOrWaked only.
+	// StreamingKGSim is the sole sender (normal completion / teardown).
 	stopStop := make(chan bool, 1)
 	kgReadyToAnswer := make(chan bool, 1)
 	kgStopLooping := false
+
+	// actionCtx is cancelled on interrupt or speak end; PerformActions /
+	// DoGetImage check it instead of competing on stopStop.
+	actionCtx, actionCancel := context.WithCancel(baseCtx)
+	defer actionCancel()
 
 	// Parent cancel for BehaviorControl lease (interrupt + normal completion).
 	controlParent, controlCancel := context.WithCancel(baseCtx)
@@ -455,19 +463,22 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 		}
 	}
 
-	interrupted := false
+	var interrupted atomic.Bool
 	go func() {
-		interrupted = InterruptKGSimWhenTouchedOrWaked(sess, stop, stopStop)
-		if interrupted {
+		if InterruptKGSimWhenTouchedOrWaked(sess, stop, stopStop) {
+			interrupted.Store(true)
+			actionCancel()
 			controlCancel()
 		}
 	}()
-	// When stop is signaled by interrupt, also cancel control (belt-and-suspenders).
+	// When stop is signaled by interrupt, cancel actionCtx + control.
 	go func() {
 		select {
 		case <-stop:
+			actionCancel()
 			controlCancel()
 		case <-controlParent.Done():
+			actionCancel()
 		}
 	}()
 
@@ -545,16 +556,16 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 				case <-speakReady:
 					respSlice = fullRespSlice
 				case <-ctx.Done():
-					interrupted = true
+					interrupted.Store(true)
 				}
-				if interrupted || ctx.Err() != nil {
+				if interrupted.Load() || ctx.Err() != nil {
 					break
 				}
 			} else {
 				break
 			}
 		}
-		if interrupted || ctx.Err() != nil {
+		if interrupted.Load() || ctx.Err() != nil {
 			break
 		}
 		if len(respSlice)-1 < numInResp {
@@ -563,7 +574,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 		logger.Println(respSlice[numInResp])
 		acts := GetActionsFromString(respSlice[numInResp])
 		nChat[len(nChat)-1].Content = fullRespText
-		disconnect = PerformActions(nChat, acts, robot, stopStop)
+		disconnect = PerformActions(nChat, acts, robot, actionCtx)
 		if disconnect {
 			break
 		}
@@ -577,11 +588,11 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 		}
 	}
 	time.Sleep(time.Millisecond * 100)
-	if !interrupted {
-		select {
-		case stopStop <- true:
-		default:
-		}
+	// End action loops (if not already cancelled by interrupt) and wake interrupter.
+	actionCancel()
+	select {
+	case stopStop <- true:
+	default:
 	}
 	// Release BehaviorControl (cancel tears stream; WithControl also sends ControlRelease).
 	controlCancel()

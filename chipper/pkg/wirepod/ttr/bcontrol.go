@@ -31,6 +31,11 @@ func SayText(esn, text string) {
 // sayText is a deprecated transitional stub. Prefer SayText(esn, text).
 // Does not open BehaviorControl or dial Vector; logs only.
 func sayText(robot *vector.Vector, text string) {
+	// Reaction phrases (sensor reactions, ambient remarks) come through
+	// here. This path is fire-and-forget - it returns before the robot has
+	// spoken - so there's no completion to re-arm on and we hold for the
+	// estimated length of the phrase instead.
+	SpeechVolumeHoldFor(robot.Cfg.SerialNo, EstimateSpeechDuration(text))
 	_ = robot
 	_ = text
 	logger.Println("sayText(robot,*): deprecated; use SayText(esn, text) via robotsession")

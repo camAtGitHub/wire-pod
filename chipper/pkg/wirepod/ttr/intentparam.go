@@ -200,6 +200,20 @@ func ParamChecker(req interface{}, intent string, speechText string, botSerial s
 			} else if len(splitPhrase) > 4 {
 				username = username + " " + strings.TrimSpace(splitPhrase[2]) + " " + strings.TrimSpace(splitPhrase[3])
 			}
+			// Stop the name at a comma or a trailing "remember my face"-type
+			// phrase, so "my name is Sarah, remember my face" enrolls just
+			// "Sarah" rather than the whole spoken sentence.
+			if ci := strings.Index(username, ","); ci != -1 {
+				username = username[:ci]
+			}
+			lowerName := strings.ToLower(username)
+			for _, tail := range []string{"remember my face", "remember this face", "remember me"} {
+				if ti := strings.Index(lowerName, tail); ti != -1 {
+					username = username[:ti]
+					break
+				}
+			}
+			username = strings.Trim(strings.TrimSpace(username), " .!?,")
 			logger.Println("Name parsed from speech: " + "`" + username + "`")
 			intentParam = "username"
 			intentParamValue = username
@@ -595,6 +609,20 @@ func prehistoricParamChecker(req interface{}, intent string, speechText string) 
 			} else if len(splitPhrase) > 4 {
 				username = username + " " + strings.TrimSpace(splitPhrase[2]) + " " + strings.TrimSpace(splitPhrase[3])
 			}
+			// Stop the name at a comma or a trailing "remember my face"-type
+			// phrase, so "my name is Sarah, remember my face" enrolls just
+			// "Sarah" rather than the whole spoken sentence.
+			if ci := strings.Index(username, ","); ci != -1 {
+				username = username[:ci]
+			}
+			lowerName := strings.ToLower(username)
+			for _, tail := range []string{"remember my face", "remember this face", "remember me"} {
+				if ti := strings.Index(lowerName, tail); ti != -1 {
+					username = username[:ti]
+					break
+				}
+			}
+			username = strings.Trim(strings.TrimSpace(username), " .!?,")
 			logger.Println("Name parsed from speech: " + "`" + username + "`")
 			intentParam = "username"
 			intentParamValue = username

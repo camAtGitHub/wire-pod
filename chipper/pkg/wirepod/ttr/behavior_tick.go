@@ -27,7 +27,7 @@ const (
 	// Short sticky after a positive face sighting. Empty probes clear occupancy
 	// immediately so away scolds track WORKDAY_AWAY_S (~30m), not sticky+away.
 	// (A 15m sticky made effective away ~45m.)
-	behaviorOccupancySticky = 2 * time.Minute
+	behaviorOccupancySticky  = 2 * time.Minute
 	// Sparse occupancy glance when we think we might still be occupied or need
 	// to confirm empty (not a named-ID stream every tick).
 	behaviorSparseProbeEvery = 2 * time.Minute
