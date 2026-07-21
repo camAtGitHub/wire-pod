@@ -1029,7 +1029,7 @@ func (service *rpcService) checkConnectionID(id string) bool {
 	connectionIdLock.Lock()
 	defer connectionIdLock.Unlock()
 	if len(connectionId) != 0 && id != connectionId {
-		log.Println("Connection id already set: current='%s', incoming='%s'", connectionId, id)
+		log.Printf("Connection id already set: current='%s', incoming='%s'\n", connectionId, id)
 		return false
 	}
 	// Check whether we are in Webots.
