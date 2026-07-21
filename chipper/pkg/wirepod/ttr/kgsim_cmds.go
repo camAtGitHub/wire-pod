@@ -717,6 +717,8 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 
 func DoNewRequest(robot *vector.Vector) {
 	time.Sleep(time.Second / 3)
+	// Multi-turn listen window for the follow-up knowledge_question.
+	SpeechVolumeEnterSession(robot.Cfg.SerialNo, 0)
 	robot.Conn.AppIntent(context.Background(), &vectorpb.AppIntentRequest{Intent: "knowledge_question"})
 }
 

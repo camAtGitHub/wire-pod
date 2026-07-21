@@ -63,6 +63,8 @@ func ParamChecker(req interface{}, intent string, speechText string, botSerial s
 			intentParam = "entity_behavior"
 			intentParamValue = "blackjack"
 			intentParams = map[string]string{intentParam: intentParamValue}
+			// Multi-turn listen window: prevent mid-hand VolumeAdjustment chirps.
+			SpeechVolumeEnterSession(botSerial, 0)
 		} else if strings.Contains(intent, "intent_play_fistbump") {
 			isParam = true
 			newIntent = "intent_play_specific_extend"
@@ -173,6 +175,8 @@ func ParamChecker(req interface{}, intent string, speechText string, botSerial s
 			intentParamValue = "VOLUME_1"
 		}
 		intentParams = map[string]string{intentParam: intentParamValue}
+		// Persist absolute volume level as desired speech volume (user intent).
+		speechVolumeSetDesiredFromParam(botSerial, intentParamValue)
 	} else if strings.Contains(intent, "intent_names_username_extend") {
 		if vars.VoskGrammerEnable {
 			SayText(botSerial, "You must add a face in the web interface. It cannot be done via voice by default.")
@@ -308,6 +312,13 @@ func ParamChecker(req interface{}, intent string, speechText string, botSerial s
 			intentParams = map[string]string{intentParam: intentParamValue}
 		}
 	}
+	// Session hold for blackjack: start (play) or refresh (hit/stand).
+	// play_blackjack may pass through without remap when botPlaySpecific is false.
+	if strings.Contains(intent, "intent_play_blackjack") ||
+		strings.Contains(intent, "intent_blackjack_hit") ||
+		strings.Contains(intent, "intent_blackjack_stand") {
+		SpeechVolumeEnterSession(botSerial, 0)
+	}
 	IntentPass(req, newIntent, speechText, intentParams, isParam)
 	if DoWeatherError {
 		if vars.APIConfig.Weather.Enable {
@@ -382,6 +393,8 @@ func ParamCheckerSlotsEnUS(req interface{}, intent string, slots map[string]stri
 			} else {
 				intentParamValue = "VOLUME_1"
 			}
+			// Persist absolute volume level as desired speech volume (user intent).
+			speechVolumeSetDesiredFromParam(botSerial, intentParamValue)
 		} else {
 			isParam = false
 			intentParam = ""
@@ -475,6 +488,8 @@ func ParamCheckerSlotsEnUS(req interface{}, intent string, slots map[string]stri
 			intentParam = "entity_behavior"
 			intentParamValue = "blackjack"
 			intentParams = map[string]string{intentParam: intentParamValue}
+			// Multi-turn listen window: prevent mid-hand VolumeAdjustment chirps.
+			SpeechVolumeEnterSession(botSerial, 0)
 		} else if strings.Contains(intent, "intent_play_fistbump") {
 			isParam = true
 			newIntent = "intent_play_specific_extend"
@@ -507,10 +522,14 @@ func ParamCheckerSlotsEnUS(req interface{}, intent string, slots map[string]stri
 			intentParams = map[string]string{intentParam: intentParamValue}
 		}
 	}
+	// Refresh session hold on blackjack hit/stand (multi-turn listen).
+	if strings.Contains(intent, "intent_blackjack_hit") || strings.Contains(intent, "intent_blackjack_stand") {
+		SpeechVolumeEnterSession(botSerial, 0)
+	}
 	IntentPass(req, newIntent, intent, intentParams, isParam)
 }
 
-func prehistoricParamChecker(req interface{}, intent string, speechText string) {
+func prehistoricParamChecker(req interface{}, intent string, speechText string, botSerial string) {
 	// intent.go detects if the stream uses opus or PCM.
 	// If the stream is PCM, it is likely a bot with 0.10.
 	// This accounts for the newer 0.10.1### builds.
@@ -587,6 +606,8 @@ func prehistoricParamChecker(req interface{}, intent string, speechText string) 
 			intentParamValue = "VOLUME_1"
 		}
 		intentParams = map[string]string{intentParam: intentParamValue}
+		// Persist absolute volume level as desired speech volume (user intent).
+		speechVolumeSetDesiredFromParam(botSerial, intentParamValue)
 	} else if strings.Contains(intent, "intent_names_username_extend") {
 		var username string
 		var nameSplitter string = ""
@@ -693,6 +714,8 @@ func prehistoricParamChecker(req interface{}, intent string, speechText string) 
 		intentParam = "entity_behavior"
 		intentParamValue = "blackjack"
 		intentParams = map[string]string{intentParam: intentParamValue}
+		// Multi-turn listen window: prevent mid-hand VolumeAdjustment chirps.
+		SpeechVolumeEnterSession(botSerial, 0)
 	} else if strings.Contains(intent, "intent_play_fistbump") {
 		isParam = true
 		newIntent = "intent_play_specific_extend"
@@ -724,5 +747,22 @@ func prehistoricParamChecker(req interface{}, intent string, speechText string) 
 		isParam = false
 		intentParams = map[string]string{intentParam: intentParamValue}
 	}
+	// Refresh session hold on blackjack hit/stand (multi-turn listen).
+	if strings.Contains(intent, "intent_blackjack_hit") || strings.Contains(intent, "intent_blackjack_stand") {
+		SpeechVolumeEnterSession(botSerial, 0)
+	}
 	IntentPass(req, newIntent, speechText, intentParams, isParam)
+}
+
+// speechVolumeSetDesiredFromParam maps VOLUME_1..VOLUME_5 intent params to
+// SpeechVolumeSetDesired. Relative volume up/down intents are not handled here.
+func speechVolumeSetDesiredFromParam(esn, volumeParam string) {
+	if !strings.HasPrefix(volumeParam, "VOLUME_") {
+		return
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(volumeParam, "VOLUME_"))
+	if err != nil {
+		return
+	}
+	SpeechVolumeSetDesired(esn, n)
 }

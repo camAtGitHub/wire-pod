@@ -16,6 +16,10 @@ func SayText(esn, text string) {
 		logger.Println("SayText: robotsession.Default is nil; cannot speak on " + esn)
 		return
 	}
+	// Raise/hold desired speech volume for the estimated utterance length.
+	// Session.Say is unary and returns when the robot accepts the request, so
+	// we size the hold from the text rather than from end-of-speech.
+	SpeechVolumeHoldFor(esn, EstimateSpeechDuration(text))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	s, err := robotsession.Default.Get(ctx, esn)

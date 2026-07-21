@@ -270,7 +270,7 @@ func ProcessTextAll(req interface{}, voiceText string, intents []vars.JsonIntent
 					if isOpus {
 						ParamChecker(req, b.Name, voiceText, botSerial)
 					} else {
-						prehistoricParamChecker(req, b.Name, voiceText)
+						prehistoricParamChecker(req, b.Name, voiceText, botSerial)
 					}
 					successMatched = true
 					matched = 1
@@ -294,7 +294,7 @@ func ProcessTextAll(req interface{}, voiceText string, intents []vars.JsonIntent
 						if isOpus {
 							ParamChecker(req, b.Name, voiceText, botSerial)
 						} else {
-							prehistoricParamChecker(req, b.Name, voiceText)
+							prehistoricParamChecker(req, b.Name, voiceText, botSerial)
 						}
 						successMatched = true
 						matched = 1

@@ -20,6 +20,7 @@ import (
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/scripting"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
+	ttr "github.com/kercre123/wire-pod/chipper/pkg/wirepod/ttr"
 )
 
 var serverFiles string = "./webroot/sdkapp"
@@ -78,6 +79,11 @@ func SdkapiHandler(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api-sdk/volume":
 		volume := r.FormValue("volume")
 		setSettingSDKintbool(robotObj, "master_volume", volume)
+		// Persist user-facing desired speech volume (pod jdoc). Live
+		// master_volume is already written above; desired must not track duck.
+		if volumeInt, err := strconv.Atoi(strings.TrimSpace(volume)); err == nil {
+			ttr.SpeechVolumeSetDesired(robotObj.ESN, volumeInt)
+		}
 		fmt.Fprintf(w, "done")
 		return
 	case r.URL.Path == "/api-sdk/locale":
