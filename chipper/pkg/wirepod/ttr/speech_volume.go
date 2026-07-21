@@ -26,13 +26,17 @@ const (
 	// not collide with a real preset, and in particular must not be 0 - Mute is
 	// a legitimate value a human can choose.
 	unknownVolume = -1
+
+	// Canonical pod-owned jdoc for desired speech volume. Never store this
+	// inside vic.RobotSettings — the pinger overwrites firmware schema docs.
+	speechVolumeThingPrefix = "vic:"
+	speechVolumeJdocName    = "wirepod.SpeechVolume"
 )
 
 var (
 	// VolumeDrop is how many presets below the speaking level Vector idles at.
-	// The speaking level itself is whatever a human last set (web UI, voice
-	// command, official app) - this patch never invents it. Set to 0 to disable
-	// the whole mechanism at runtime.
+	// The speaking level itself is the human-desired level (jdoc + UI/intents).
+	// Set to 0 to disable the whole raise/duck mechanism at runtime.
 	VolumeDrop = envInt("VECTOR_VOLUME_DROP", 2)
 
 	// VolumeHangTime is the margin held on top of the estimated speech length
@@ -45,6 +49,12 @@ var (
 	// speaks slowly and deliberately; erring long only costs a little idle
 	// delay, whereas erring short ducks him mid-sentence.
 	VolumeMsPerWord = envInt("VECTOR_VOLUME_MS_PER_WORD", 400)
+
+	// VolumeTurnMs is the default hold for SpeechVolumeEnterTurn when d <= 0.
+	VolumeTurnMs = envInt("VECTOR_VOLUME_TURN_MS", 15000)
+
+	// VolumeSessionMs is the default hold for SpeechVolumeEnterSession when d <= 0.
+	VolumeSessionMs = envInt("VECTOR_VOLUME_SESSION_MS", 45000)
 )
 
 func envInt(key string, def int) int {
@@ -69,6 +79,25 @@ func clampVolume(v int) int {
 	return v
 }
 
+// idleLevel is the ducked level for a given desired speech volume and drop.
+func idleLevel(desired, drop int) int {
+	return clampVolume(desired - drop)
+}
+
+// volumeMode controls how long a hold lasts and how restore demotes.
+type volumeMode int
+
+const (
+	modeUtterance volumeMode = iota
+	modeTurn
+	modeSession
+)
+
+// speechVolumeDoc is the JsonDoc payload for wirepod.SpeechVolume.
+type speechVolumeDoc struct {
+	DesiredSpeechVolume int `json:"desired_speech_volume"`
+}
+
 type volumeState struct {
 	// mu serializes ALL work for one robot, network calls included. Holding a
 	// lock across I/O is usually a smell; here it is the entire point. The bump
@@ -81,13 +110,16 @@ type volumeState struct {
 
 	loud      bool
 	loudUntil time.Time
+	mode      volumeMode
 
-	// speakLevel is the level a human last asked for, as far as we can tell.
-	speakLevel int
+	// desired is the level a human last asked for (source of truth for speech).
+	// Persisted in wirepod.SpeechVolume jdoc. Never updated by restore/duck.
+	desired int
 	// lastWritten is the level THIS patch last wrote. The difference between
-	// the two is the whole trick: if a fresh read doesn't match lastWritten,
-	// something other than us moved the volume, and that's a human.
+	// live master_volume and lastWritten is how we spot a human change.
 	lastWritten int
+	// desiredLoaded is true after we have tried jdoc (and optional live seed).
+	desiredLoaded bool
 }
 
 var (
@@ -121,20 +153,78 @@ func EstimateSpeechDuration(text string) time.Duration {
 	return d
 }
 
-// SpeechVolumeBump raises the robot to its speaking level if it isn't already
-// there and holds it for VolumeHangTime. Cheap and safe to call on every
-// utterance: once loud, further calls only extend the deadline and issue no
-// HTTP at all, which is what stops the level pumping between the sentence
-// chunks of one reply.
+// SpeechVolumeBump raises the robot to its desired speaking level if it isn't
+// already there and holds it for VolumeHangTime. Cheap and safe to call on
+// every utterance: once loud, further calls only extend the deadline.
 func SpeechVolumeBump(esn string) {
-	speechVolumeHold(esn, VolumeHangTime)
+	speechVolumeHold(esn, VolumeHangTime, modeUtterance)
 }
 
 // SpeechVolumeHoldFor is SpeechVolumeBump with an explicit minimum hold on top
 // of the hang time - for callers that know roughly how long the utterance will
 // run but don't block until it finishes.
 func SpeechVolumeHoldFor(esn string, d time.Duration) {
-	speechVolumeHold(esn, d+VolumeHangTime)
+	speechVolumeHold(esn, d+VolumeHangTime, modeUtterance)
+}
+
+// SpeechVolumeEnterTurn holds desired volume for one reply cycle (or d if > 0).
+// d <= 0 uses VECTOR_VOLUME_TURN_MS.
+func SpeechVolumeEnterTurn(esn string, d time.Duration) {
+	if d <= 0 {
+		d = time.Duration(VolumeTurnMs) * time.Millisecond
+	}
+	speechVolumeHold(esn, d, modeTurn)
+}
+
+// SpeechVolumeEnterSession holds desired volume for a multi-turn / listen window.
+// d <= 0 uses VECTOR_VOLUME_SESSION_MS.
+func SpeechVolumeEnterSession(esn string, d time.Duration) {
+	if d <= 0 {
+		d = time.Duration(VolumeSessionMs) * time.Millisecond
+	}
+	speechVolumeHold(esn, d, modeSession)
+}
+
+// SpeechVolumeLeaveSession demotes session/turn to utterance and schedules a
+// short hang before restore ducks to idle. Unlike holds, this may shorten
+// loudUntil so a long session ends promptly after leave.
+func SpeechVolumeLeaveSession(esn string) {
+	if esn == "" || VolumeDrop <= 0 {
+		return
+	}
+	st := volumeStateFor(esn)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.mode = modeUtterance
+	st.loudUntil = time.Now().Add(VolumeHangTime)
+}
+
+// SpeechVolumeSetDesired clamps level to 0–5, updates RAM, and persists the
+// desired speech volume to the pod jdoc. Does not write live master_volume.
+func SpeechVolumeSetDesired(esn string, level int) {
+	if esn == "" {
+		return
+	}
+	level = clampVolume(level)
+	st := volumeStateFor(esn)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.desired = level
+	st.desiredLoaded = true
+	saveDesiredToJdoc(esn, level)
+}
+
+// SpeechVolumeDesired returns the cached/jdoc desired level, or unknownVolume
+// (-1) if it has never been observed.
+func SpeechVolumeDesired(esn string) int {
+	if esn == "" {
+		return unknownVolume
+	}
+	st := volumeStateFor(esn)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ensureDesiredLocked(esn, st)
+	return st.desired
 }
 
 // volumeStateFor returns the state for a robot, creating it on first sight.
@@ -144,13 +234,128 @@ func volumeStateFor(esn string) *volumeState {
 	defer volumeMu.Unlock()
 	st, ok := volumeStates[esn]
 	if !ok {
-		st = &volumeState{speakLevel: unknownVolume, lastWritten: unknownVolume}
+		st = &volumeState{desired: unknownVolume, lastWritten: unknownVolume}
 		volumeStates[esn] = st
 	}
 	return st
 }
 
-func speechVolumeHold(esn string, d time.Duration) {
+// loadDesiredFromJdoc reads wirepod.SpeechVolume for vic:esn.
+func loadDesiredFromJdoc(esn string) (int, bool) {
+	jdoc, ok := vars.GetJdoc(speechVolumeThingPrefix+esn, speechVolumeJdocName)
+	if !ok || strings.TrimSpace(jdoc.JsonDoc) == "" {
+		return unknownVolume, false
+	}
+	var doc speechVolumeDoc
+	if err := json.Unmarshal([]byte(jdoc.JsonDoc), &doc); err != nil {
+		return unknownVolume, false
+	}
+	return clampVolume(doc.DesiredSpeechVolume), true
+}
+
+// saveDesiredToJdoc persists desired under thing "vic:"+esn. AddJdoc already
+// calls WriteJdocs; do not call WriteJdocs again.
+func saveDesiredToJdoc(esn string, level int) {
+	level = clampVolume(level)
+	thing := speechVolumeThingPrefix + esn
+	jdoc, exists := vars.GetJdoc(thing, speechVolumeJdocName)
+	if !exists {
+		jdoc.DocVersion = 1
+		jdoc.FmtVersion = 1
+		jdoc.ClientMetadata = "wirepod-speech-volume"
+	}
+	raw, err := json.Marshal(speechVolumeDoc{DesiredSpeechVolume: level})
+	if err != nil {
+		fmt.Printf("[volume] %s: marshal desired jdoc: %v\n", esn, err)
+		return
+	}
+	jdoc.JsonDoc = string(raw)
+	vars.AddJdoc(thing, speechVolumeJdocName, jdoc)
+}
+
+// ensureDesiredLocked seeds st.desired from jdoc, or once from live master_volume
+// on first use when the jdoc is missing. Caller must hold st.mu.
+func ensureDesiredLocked(esn string, st *volumeState) {
+	if st.desiredLoaded && st.desired != unknownVolume {
+		return
+	}
+	if level, ok := loadDesiredFromJdoc(esn); ok {
+		st.desired = level
+		st.desiredLoaded = true
+		return
+	}
+	// First use and no jdoc: read live once, treat as desired, persist.
+	cur, err := getMasterVolume(esn)
+	if err != nil {
+		st.desiredLoaded = true // avoid hammering; next SetDesired/hold may retry via unknown
+		return
+	}
+	st.desired = cur
+	st.desiredLoaded = true
+	saveDesiredToJdoc(esn, cur)
+}
+
+// shouldAdoptDesired decides whether live cur is a human volume change that
+// should become the new desired. Pure function for tests and hold path.
+//
+// Rules (binding):
+//   - cur == lastWritten → no adopt (our own write)
+//   - desired known and cur == idle(desired, drop) → never adopt (our duck)
+//   - desired known and cur == desired → no adopt (already at speak)
+//   - otherwise → human change: adopt cur
+//
+// When desired is unknown, any cur that is not lastWritten is adopted.
+func shouldAdoptDesired(cur, lastWritten, desired, drop int) (newDesired int, adopt bool) {
+	if cur == lastWritten {
+		return desired, false
+	}
+	if desired != unknownVolume {
+		if cur == idleLevel(desired, drop) {
+			return desired, false
+		}
+		if cur == desired {
+			return desired, false
+		}
+	}
+	return cur, true
+}
+
+// defaultHoldDuration returns d, or the mode's env default when d <= 0.
+// Exported for tests via the package-level env ints; pure for turn/session.
+func defaultHoldDuration(d time.Duration, mode volumeMode) time.Duration {
+	if d > 0 {
+		return d
+	}
+	switch mode {
+	case modeTurn:
+		return time.Duration(VolumeTurnMs) * time.Millisecond
+	case modeSession:
+		return time.Duration(VolumeSessionMs) * time.Millisecond
+	default:
+		return VolumeHangTime
+	}
+}
+
+// rankMode returns whether next should replace current (session > turn > utterance).
+// Entering a higher-or-equal mode upgrades/keeps; LeaveSession demotes explicitly.
+func applyMode(st *volumeState, next volumeMode) {
+	// Session upgrades everything; turn upgrades utterance; utterance never demotes session/turn.
+	if next == modeSession {
+		st.mode = modeSession
+		return
+	}
+	if next == modeTurn && st.mode != modeSession {
+		st.mode = modeTurn
+		return
+	}
+	if next == modeUtterance && st.mode == modeUtterance {
+		// stay utterance
+		return
+	}
+	// HoldFor/Bump while in session or turn: keep elevated mode, only extend deadline.
+}
+
+func speechVolumeHold(esn string, d time.Duration, mode volumeMode) {
 	if esn == "" || VolumeDrop <= 0 {
 		return
 	}
@@ -167,42 +372,57 @@ func speechVolumeHold(esn string, d time.Duration) {
 	if until := time.Now().Add(d); until.After(st.loudUntil) {
 		st.loudUntil = until
 	}
+	applyMode(st, mode)
+
 	if st.loud {
-		// Already loud: deadline extended, nothing else to do. This is the
-		// common path (every chunk after the first) and it touches no network.
+		// Already loud: deadline extended, mode maybe upgraded, no HTTP.
 		return
 	}
 
-	// Transitioning idle -> loud. Resync the speaking level: if the robot's
-	// current level isn't the one we last wrote, something else moved it, and
-	// the only something else is a human (web UI, voice command, app).
+	ensureDesiredLocked(esn, st)
+
+	// Transitioning idle -> loud. Resync desired only on true human changes.
 	cur, err := getMasterVolume(esn)
-	switch {
-	case err == nil && cur != st.lastWritten:
-		st.speakLevel = cur
-	case err != nil && st.speakLevel == unknownVolume:
+	if err == nil {
+		if newDes, adopt := shouldAdoptDesired(cur, st.lastWritten, st.desired, VolumeDrop); adopt {
+			st.desired = newDes
+			st.desiredLoaded = true
+			saveDesiredToJdoc(esn, newDes)
+		}
+	} else if st.desired == unknownVolume {
 		// Never observed this robot and can't read it now - don't guess a
 		// level. Stays not-loud, so the next utterance retries.
-		fmt.Printf("[volume] %s: cannot read level, skipping bump: %v\n", esn, err)
+		fmt.Printf("[volume] %s: cannot read level, skipping hold: %v\n", esn, err)
 		return
 	}
 
-	if st.speakLevel <= volumeMin {
+	if st.desired <= volumeMin {
 		// A human muted him. Respect that absolutely: never raise, never write.
 		// Stays not-loud so we re-read next time and notice an unmute.
 		return
 	}
-	if err := setMasterVolume(esn, st.speakLevel); err != nil {
+
+	// Transition-only write: if already at desired, just mark loud.
+	if err == nil && cur == st.desired {
+		st.lastWritten = st.desired
+		st.loud = true
+		return
+	}
+	if st.lastWritten == st.desired && err != nil {
+		// Can't confirm live, but we last wrote desired — treat as loud.
+		st.loud = true
+		return
+	}
+
+	if err := setMasterVolume(esn, st.desired); err != nil {
 		// Stays not-loud so the next utterance retries, rather than believing
 		// we're loud while actually sitting at the idle level.
 		return
 	}
-	// Only now is it true. Both facts are recorded under the same lock that
-	// covered the write, so no reader can observe one without the other.
-	st.lastWritten = st.speakLevel
+	st.lastWritten = st.desired
 	st.loud = true
-	fmt.Printf("[volume] %s raised to %d to speak (idles at %d)\n",
-		esn, st.speakLevel, clampVolume(st.speakLevel-VolumeDrop))
+	idle := idleLevel(st.desired, VolumeDrop)
+	fmt.Printf("[volume] %s raised to desired=%d (idle=%d)\n", esn, st.desired, idle)
 }
 
 // volumeRestoreLoop drops each robot back to its idle level once it has been
@@ -226,27 +446,34 @@ func volumeRestoreLoop() {
 }
 
 // restoreOne drops a single robot to idle if its hold has lapsed. Takes the
-// same per-robot lock the bump path uses, so the two can never interleave -
-// which is what stops a bump reading a half-applied restore and mistaking it
-// for a human changing the volume.
+// same per-robot lock the bump path uses, so the two can never interleave.
+// NEVER saves desired on restore (duck must not become the new speech level).
 func restoreOne(esn string, st *volumeState) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if !st.loud || !time.Now().After(st.loudUntil) {
 		return
 	}
-	if st.speakLevel == unknownVolume {
+	// Session / turn / utterance all duck when loudUntil expires. LeaveSession
+	// only demotes mode and shortens the deadline; restore still uses loudUntil.
+	if st.desired == unknownVolume {
 		st.loud = false
 		return
 	}
-	idle := clampVolume(st.speakLevel - VolumeDrop)
-	if err := setMasterVolume(esn, idle); err != nil {
-		// Stay loud and retry on the next tick.
-		return
+	idle := idleLevel(st.desired, VolumeDrop)
+	// Transition-only: skip HTTP if we already wrote idle.
+	if st.lastWritten != idle {
+		if err := setMasterVolume(esn, idle); err != nil {
+			// Stay loud and retry on the next tick.
+			return
+		}
+		st.lastWritten = idle
 	}
-	st.lastWritten = idle
 	st.loud = false
-	fmt.Printf("[volume] %s dropped to %d (idle)\n", esn, idle)
+	if st.mode != modeUtterance {
+		st.mode = modeUtterance
+	}
+	fmt.Printf("[volume] %s dropped to idle=%d\n", esn, idle)
 }
 
 // robotEndpoint resolves an ESN to the robot's gateway host and token.
