@@ -37,6 +37,14 @@ func ObserveFaceBriefly(esn string) {
 		return
 	}
 	if sawAny || faceID != 0 || name != "" {
+		// Desk occupancy for workday/jokes is sticky on lastSeenAnyFace.
+		// Without this, only the sparse behavior-tick probe can mark the desk
+		// occupied — voice-start faces updated chat context but left Work Day
+		// stuck in no_show / empty.
+		NoteAnyFaceSeen()
 		notifyFaceSeen(faceID, name)
+		fmt.Printf("[face-probe] saw face id=%d name=%q for %s\n", faceID, name, esn)
+	} else {
+		fmt.Printf("[face-probe] no face event in window for %s\n", esn)
 	}
 }
