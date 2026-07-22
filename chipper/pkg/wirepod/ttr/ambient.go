@@ -257,6 +257,9 @@ func ambientReact(esn, text string, investigate bool) {
 			if investigate {
 				ambientInvestigateMove(ctx, robot)
 			}
+			// Raise to desired speech volume for this phrase (same as SayText(esn)).
+			// After investigate so motion does not burn the hold window.
+			SpeechVolumeHoldFor(esn, EstimateSpeechDuration(text))
 			_, sayErr := robot.Conn.SayText(ctx, &vectorpb.SayTextRequest{
 				Text:           text,
 				UseVectorVoice: true,
