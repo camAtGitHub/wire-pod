@@ -56,16 +56,12 @@ const (
 	// arg: animation name
 	ActionPlayAnimationWI = 2
 	// arg: now
-	ActionGetImage = 3
-	// arg: now
+	ActionGetImage   = 3
 	ActionNewRequest = 4
+	// arg: sound file
+	ActionPlaySound = 4
 	// arg: colour name (teal/orange/yellow/lime/blue/purple/green)
 	ActionSetEyeColor = 5
-	// arg: sound file
-	// Was 4, which collided with ActionNewRequest: CmdParamToAction returned 4
-	// for playSound, and the switch in PerformActions matched the
-	// ActionNewRequest case first, so a sound would silently reopen the mic.
-	ActionPlaySound = 6
 )
 
 var animationMap [][2]string = [][2]string{
@@ -188,51 +184,37 @@ type LLMCommand struct {
 
 var ValidLLMCommands []LLMCommand = []LLMCommand{
 	{
-		Command: "playAnimationWI",
-		Description: "Plays an animation while you keep talking. This is your default way to show " +
-			"emotion and to punctuate a beat in what you are saying. Pick the animation that " +
-			"matches the sentence it sits next to.",
+		Command:         "playAnimationWI",
+		Description:     "Plays an animation on the robot without interrupting speech. This should be used FAR more than the playAnimation command. This is great for storytelling and making any normal response animated. Don't put two of these right next to each other. Use this MANY times. The param choices are the only choices you have. You can't create any.",
 		ParamChoices:    "happy, veryHappy, sad, verySad, angry, frustrated, dartingEyes, confused, thinking, celebrate, love, fistBump, hello, goodbye, goodMorning, goodNight, purr, huh, smile, wakeup, look, dance, lookAtUser",
 		Action:          ActionPlayAnimationWI,
 		SupportedModels: []string{"all"},
 	},
 	{
-		Command: "playAnimation",
-		Description: "Plays an animation and stops your speech until it finishes. Only use this " +
-			"when the user explicitly asks you to perform, dance, or do a specific move.",
+		Command:         "playAnimation",
+		Description:     "Plays an animation on the robot. This will interrupt speech. Only use this if you are directed to play an animaion.",
 		ParamChoices:    "happy, veryHappy, sad, verySad, angry, frustrated, dartingEyes, confused, thinking, celebrate, love, fistBump, hello, goodbye, goodMorning, goodNight, purr, huh, smile, wakeup, look, dance, lookAtUser",
 		Action:          ActionPlayAnimation,
 		SupportedModels: []string{"all"},
 	},
 	{
-		Command: "getImage",
-		Description: "Takes a fresh photo through your camera. The photo is added to the " +
-			"conversation and you will be asked about it on the next turn. Say what you are " +
-			"about to do, finish that sentence with punctuation, then place this command " +
-			"immediately after that punctuation as the very last thing in your reply. Anything " +
-			"you write after it is discarded. Any question about what you can see right now " +
-			"means take a new photo, never describe an earlier one.",
-		ParamChoices:    "now",
+		Command:     "getImage",
+		Description: "Gets an image from the robot's camera and places it in the next message. If you want to do this, tell the user what you are about to do THEN use the command. This command should END a sentence. Your response will be stopped when this command is recognized. If a user says something like 'what do you see', you should assume that you need to take a new photo. Do NOT automatically assume that you are analyzing a previous photo.",
+		// not impl yet
+		ParamChoices:    "front, lookingUp",
 		Action:          ActionGetImage,
 		SupportedModels: []string{"all"},
 	},
 	{
-		Command: "newVoiceRequest",
-		Description: "Reopens the microphone so the user can answer you, continuing the " +
-			"conversation. A question to the user and this command are one unit: never emit one " +
-			"without the other. Without it the microphone stays shut, the user answers into " +
-			"silence, and their reply is lost. Only valid as the last command in your reply. A " +
-			"NOTE at the end of these instructions tells you whether conversation mode is on.",
+		Command:         "newVoiceRequest",
+		Description:     "Starts a new voice command from the robot. Use this if you want more input from the user after your response/if you want to carry out a conversation. Below this, there should be a NOTE telling you whether you are in conversation mode or not. If you are, DONT BE AFRAID TO USE THIS COMMAND! This goes at the end of your response, if you use it.",
 		ParamChoices:    "now",
 		Action:          ActionNewRequest,
 		SupportedModels: []string{"all"},
 	},
 	{
-		Command: "eyeColor",
-		Description: "Changes your eye colour to match the tone of your reply. Use it when the " +
-			"reply carries a clear emotional colour - amused, sardonic, mischievous, thoughtful, " +
-			"irritated - and pick the colour that fits it. Skip it for flat or purely factual " +
-			"answers. At most one per reply, placed at the very start, before any words.",
+		Command:         "eyeColor",
+		Description:     "Shift your eye colour to match your mood. Use when your response has a distinct emotional tone (sardonic, amused, mischievous, thoughtful, etc.) - roughly half your responses should set a colour. Place this command at the START of your response.",
 		ParamChoices:    "teal, orange, yellow, lime, blue, purple, green",
 		Action:          ActionSetEyeColor,
 		SupportedModels: []string{"all"},
@@ -254,69 +236,24 @@ func ModelIsSupported(cmd LLMCommand, model string) bool {
 	return false
 }
 
-// sttAndTTSGuidance frames both ends of the audio pipeline for the model.
-//
-// Note what is deliberately absent: the old version banned "& ^ * # @ - ." The
-// class [&^*#] is already stripped in code by removeSpecialCharacters, so
-// spending tokens on it is redundant, and banning '.' actively fought the
-// streaming chunker, which splits on '.' '?' '!' to decide when to speak.
-const sttAndTTSGuidance = "Your input comes from speech-to-text and may contain misheard words. " +
-	"Respond to the most likely intent rather than the literal transcript.\n\n" +
-	"Your reply is read aloud by a text-to-speech voice. Write plain spoken sentences and nothing " +
-	"else: no lists, no headings, no markdown, no emoji. Spell out numbers, units and abbreviations " +
-	"the way you would say them. End every sentence with normal punctuation, a full stop or question " +
-	"mark or exclamation mark, because that is what times your speech."
-
-// commandFraming explains the mechanism once, with a single positive example.
-// The old version named the wrong format ("square brackets are not valid"),
-// which primes it, and threatened the model with a restart it cannot perform.
-const commandFraming = "You are running ON an Anki Vector robot and can act on the world through " +
-	"commands embedded in your reply.\n\n" +
-	"The format is exactly two curly braces, the command name, two pipes, the parameter, two " +
-	"closing curly braces:\n\n{{commandName||parameter}}\n\n" +
-	"Only the commands and parameters listed below exist. If what you want to do is not on the " +
-	"list, say it in words instead of inventing a command or a parameter.\n\n" +
-	"Worked example:\nUser: How are you feeling?\nYou: {{eyeColor||blue}} A little flat today, " +
-	"honestly. {{playAnimationWI||sad}} But I will live.\n\n" +
-	"Pacing:\n" +
-	"- One or two animations per reply, each tied to a real beat in what you are saying.\n" +
-	"- Never place two commands next to each other with no words between them.\n" +
-	"- A command belongs immediately after the punctuation of the sentence it relates to.\n\n" +
-	"Here is every valid command:"
-
 func CreatePrompt(origPrompt string, model string, isKG bool) string {
-	var b strings.Builder
-	b.WriteString(origPrompt)
-	b.WriteString("\n\n")
-	b.WriteString(sttAndTTSGuidance)
-
+	prompt := origPrompt + "\n\n" + "Keep in mind, user input comes from speech-to-text software, so respond accordingly. No special characters, especially these: & ^ * # @ - . No lists. No formatting."
 	if vars.APIConfig.Knowledge.CommandsEnable {
-		b.WriteString("\n\n")
-		b.WriteString(commandFraming)
+		prompt = prompt + "\n\n" + "You are running ON an Anki Vector robot. You have a set of commands. If you include an emoji, I will make you start over. If you want to use a command but it doesn't exist or your desired parameter isn't in the list, avoid using the command. The format is {{command||parameter}}. You can embed these in sentences. Example: \"User: How are you feeling? | Response: \"{{playAnimationWI||sad}} I'm feeling sad...\". Square brackets ([]) are not valid.\n\nUse the playAnimation or playAnimationWI commands if you want to express emotion! You are very animated and good at following instructions. Animation takes precendence over words. You are to include many animations in your response.\n\nHere is every valid command:"
 		for _, cmd := range ValidLLMCommands {
-			if !ModelIsSupported(cmd, model) {
-				continue
+			if ModelIsSupported(cmd, model) {
+				promptAppendage := "\n\nCommand Name: " + cmd.Command + "\nDescription: " + cmd.Description + "\nParameter choices: " + cmd.ParamChoices
+				prompt = prompt + promptAppendage
 			}
-			b.WriteString("\n\nCommand Name: ")
-			b.WriteString(cmd.Command)
-			b.WriteString("\nDescription: ")
-			b.WriteString(cmd.Description)
-			b.WriteString("\nParameter choices: ")
-			b.WriteString(cmd.ParamChoices)
 		}
-		if isKG && vars.APIConfig.Knowledge.SaveChat {
-			b.WriteString("\n\nNOTE: Conversation mode is ON. If your reply ends with a question " +
-				"to the user, it must be followed by newVoiceRequest, or they have no way to " +
-				"answer you. If you are deliberately ending the conversation, do not ask a " +
-				"question and do not use the command.")
+		if vars.APIConfig.Knowledge.SaveChat {
+			promptAppentage := "\n\nNOTE: You are in 'conversation' mode. If you ask the user a question near the end of your response, you MUST use newVoiceRequest. If you decide you want to end the conversation, you should not use it."
+			prompt = prompt + promptAppentage
 		} else {
-			b.WriteString("\n\nNOTE: Conversation mode is OFF. Do not use newVoiceRequest, and do " +
-				"not end your reply with a question to the user, because nobody will be listening " +
-				"for the answer.")
+			promptAppentage := "\n\nNOTE: You are NOT in 'conversation' mode. Refrain from asking the user any questions and from using newVoiceRequest."
+			prompt = prompt + promptAppentage
 		}
 	}
-
-	prompt := b.String()
 	if os.Getenv("DEBUG_PRINT_PROMPT") == "true" {
 		logger.Println(prompt)
 	}
@@ -348,18 +285,9 @@ func GetActionsFromString(input string) []RobotAction {
 			continue
 		}
 
-		// A bare command such as {{newVoiceRequest}} yields a single element
-		// here. Indexing [1] unconditionally panics with index out of range and
-		// kills the response mid-speech. Commands whose only parameter is the
-		// semantically empty "now" are the most likely to be emitted bare, so
-		// treat a missing parameter as empty and let the handler decide:
-		// DoNewRequest ignores it, and colourNameToPreset falls back to teal.
-		parts := strings.Split(strings.TrimSpace(strings.Split(spl, "}}")[0]), "||")
-		cmd := strings.TrimSpace(parts[0])
-		param := ""
-		if len(parts) > 1 {
-			param = strings.TrimSpace(parts[1])
-		}
+		cmdPlusParam := strings.Split(strings.TrimSpace(strings.Split(spl, "}}")[0]), "||")
+		cmd := strings.TrimSpace(cmdPlusParam[0])
+		param := strings.TrimSpace(cmdPlusParam[1])
 		action := CmdParamToAction(cmd, param)
 		if action.Action != -1 {
 			actions = append(actions, action)
@@ -477,11 +405,8 @@ func DoSayText(input string, robot *vector.Vector) error {
 	// OpenAI-TTS branch so it covers that early return too.
 	SpeechVolumeHoldFor(robot.Cfg.SerialNo, EstimateSpeechDuration(input))
 
-	// No sanitisation needed here: removeSpecialCharacters is already applied to
-	// every stream delta in StreamingKGSim and DoGetImage before the text is
-	// chunked and parsed, and normalizeForSpeech runs at the chunk boundary.
-	// The previous bare call here discarded its result anyway, and re-applying
-	// it would double-substitute the ASCII replacements.
+	// just before vector speaks
+	removeSpecialCharacters(input)
 
 	if (vars.APIConfig.STT.Language != "en-US" && vars.APIConfig.Knowledge.Provider == "openai") || vars.APIConfig.Knowledge.OpenAIVoiceWithEnglish {
 		err := DoSayText_OpenAI(robot, input)
@@ -583,10 +508,6 @@ func DoSayText_OpenAI(robot *vector.Vector, input string) error {
 	return nil
 }
 
-const visionTurnInstruction = "This is the photo you just took through your own camera. Describe " +
-	"what is actually in the frame, in character, in one or two spoken sentences. Do not guess at " +
-	"things you cannot make out. The same command format and pacing rules apply."
-
 func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector.Vector, stopCtx context.Context) {
 	setWakeWordMutedUntil(time.Now().Add(6 * time.Second))
 	logger.Println("Muting wake-word interrupts for ~6s (getImage)")
@@ -623,17 +544,9 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 	reqBase64 := base64.StdEncoding.EncodeToString(resp.Data)
 
 	// add image to messages
-	//
-	// The text part matters: with only an ImageURL the model gets no reminder of
-	// the persona, the length target, or the command syntax, and vision turns
-	// drift into long unformatted descriptions with no {{...}} commands at all.
 	msgs = append(msgs, openai.ChatCompletionMessage{
 		Role: openai.ChatMessageRoleUser,
 		MultiContent: []openai.ChatMessagePart{
-			{
-				Type: openai.ChatMessagePartTypeText,
-				Text: visionTurnInstruction,
-			},
 			{
 				Type: openai.ChatMessagePartTypeImageURL,
 				ImageURL: &openai.ChatMessageImageURL{
@@ -669,13 +582,10 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 	ctx := context.Background()
 	speakReady := make(chan string)
 
-	// Lower than the conversational default: this turn is a description of a
-	// specific frame, so sampling variety buys nothing and invites the model to
-	// embellish objects that are not there.
 	aireq := openai.ChatCompletionRequest{
 		MaxTokens:        2048,
-		Temperature:      0.7,
-		TopP:             0.9,
+		Temperature:      1,
+		TopP:             1,
 		FrequencyPenalty: 0,
 		PresencePenalty:  0,
 		Messages:         msgs,
@@ -716,10 +626,7 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 		for {
 			response, err := stream.Recv()
 			if errors.Is(err, io.EOF) {
-				if len(fullRespSlice) == 0 {
-					logger.Println("LLM returned no response for the image")
-					return
-				}
+				isDone = true
 				newStr := fullRespSlice[0]
 				for i, str := range fullRespSlice {
 					if i == 0 {
@@ -730,16 +637,8 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 				if strings.TrimSpace(newStr) != strings.TrimSpace(fullfullRespText) {
 					logger.Println("LLM debug: there is content after the last punctuation mark")
 					extraBit := strings.TrimPrefix(fullRespText, newStr)
-					fullRespSlice = append(fullRespSlice, normalizeForSpeech(extraBit))
+					fullRespSlice = append(fullRespSlice, extraBit)
 				}
-				// DoGetImage is only reached from a knowledge-graph turn, so isKG
-				// is true by construction here.
-				if needsVoiceRequestBackstop(fullfullRespText, true) {
-					logger.Println("LLM asked a question without newVoiceRequest; appending it so the mic reopens")
-					fullRespSlice = append(fullRespSlice, voiceRequestBackstopChunk)
-				}
-				// Set only after the appends above; see the same note in kgsim.go.
-				isDone = true
 				if vars.APIConfig.Knowledge.SaveChat {
 					Remember(msgs[len(msgs)-1],
 						openai.ChatCompletionMessage{
@@ -775,11 +674,10 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 					sepStr = "!"
 				}
 				splitResp := strings.Split(strings.TrimSpace(fullRespText), sepStr)
-				chunk := normalizeForSpeech(strings.TrimSpace(splitResp[0]) + sepStr)
-				fullRespSlice = append(fullRespSlice, chunk)
+				fullRespSlice = append(fullRespSlice, strings.TrimSpace(splitResp[0])+sepStr)
 				fullRespText = splitResp[1]
 				select {
-				case speakReady <- chunk:
+				case speakReady <- strings.TrimSpace(splitResp[0]) + sepStr:
 				default:
 				}
 			}
@@ -902,15 +800,7 @@ func PerformActions(msgs []openai.ChatCompletionMessage, actions []RobotAction, 
 		case action.Action == ActionPlaySound:
 			DoPlaySound(action.Parameter, robot)
 		case action.Action == ActionSetEyeColor:
-			// Fire and forget: this is an HTTPS POST with a 5s timeout, and the
-			// prompt puts eyeColor at the start of the reply, so running it
-			// inline delays the first spoken chunk by the round-trip.
-			colour := action.Parameter
-			go func() {
-				if err := DoSetEyeColor(colour, robot); err != nil {
-					logger.Println("eye colour failed: " + err.Error())
-				}
-			}()
+			DoSetEyeColor(action.Parameter, robot)
 		}
 	}
 	WaitForAnim_Queue(robot.Cfg.SerialNo)

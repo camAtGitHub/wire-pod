@@ -25,22 +25,18 @@ import (
 const (
 	behaviorTickInterval = 60 * time.Second
 	// Short sticky after a positive face sighting. Empty probes clear occupancy
-	// only after behaviorEmptyProbesToClear consecutive misses so a single
-	// flaky 4–6s secondary face stream does not wipe the desk for Work Day.
-	behaviorOccupancySticky = 2 * time.Minute
+	// immediately so away scolds track WORKDAY_AWAY_S (~30m), not sticky+away.
+	// (A 15m sticky made effective away ~45m.)
+	behaviorOccupancySticky  = 2 * time.Minute
 	// Sparse occupancy glance when we think we might still be occupied or need
 	// to confirm empty (not a named-ID stream every tick).
 	behaviorSparseProbeEvery = 2 * time.Minute
-	// Match voice-start ObserveFaceBriefly window; 4s was too short when the
-	// head is mid-turn or the secondary EventStream is slow to first event.
-	behaviorFaceProbeWindow = 6 * time.Second
-	// How many consecutive empty probes before treating the desk as empty.
-	behaviorEmptyProbesToClear = 2
+	behaviorFaceProbeWindow  = 4 * time.Second
 )
 
 // lastSeenAnyFace is the unix time any face event was observed (greeting,
-// voice face probe, or a behavior probe). Used as a cheap occupancy proxy.
-// Zero means "unknown / empty" after enough empty probes clear it.
+// sensor face notify, or a behavior probe). Used as a cheap occupancy proxy.
+// Zero means "unknown / empty" after a failed probe clears it.
 var lastSeenAnyFace atomic.Int64
 
 // lastBehaviorNeedIdentity is sticky: after a need_identity response we probe
@@ -51,17 +47,13 @@ var lastBehaviorNeedIdentity atomic.Bool
 // occupancy (not full ID requirement — any face counts).
 var lastSparseOccupancyProbe atomic.Int64
 
-// consecutiveEmptyFaceProbes counts empty ProbeFace results; reset on any face.
-var consecutiveEmptyFaceProbes atomic.Int64
-
 // NoteAnyFaceSeen records that someone was at the desk zone (any face).
-// Safe to call from greeting / voice face probe / behavior tick.
+// Safe to call from greeting / sensor paths; behavior tick also updates it.
 func NoteAnyFaceSeen() {
 	lastSeenAnyFace.Store(time.Now().Unix())
-	consecutiveEmptyFaceProbes.Store(0)
 }
 
-// NoteDeskEmpty clears sticky occupancy after enough consecutive empty probes.
+// NoteDeskEmpty clears sticky occupancy after a probe saw no face.
 func NoteDeskEmpty() {
 	lastSeenAnyFace.Store(0)
 }
@@ -167,10 +159,6 @@ func behaviorProbeAnyFace(esn string) (faceID int32, name string, sawAny bool) {
 	}
 	if saw {
 		NoteAnyFaceSeen()
-		fmt.Printf("[behavior-tick] probe saw face id=%d name=%q for %s\n", fid, fname, esn)
-	} else {
-		fmt.Printf("[behavior-tick] probe empty for %s (no robot_observed_face in %s)\n",
-			esn, behaviorFaceProbeWindow)
 	}
 	return fid, fname, saw
 }
@@ -219,15 +207,7 @@ func behaviorTickOnce(esn string) bool {
 				}
 			}
 		} else {
-			// One empty glance is not enough — secondary face streams miss.
-			n := consecutiveEmptyFaceProbes.Add(1)
-			if n >= int64(behaviorEmptyProbesToClear) {
-				fmt.Printf("[behavior-tick] %d empty probes → desk empty for %s\n", n, esn)
-				NoteDeskEmpty()
-			} else {
-				fmt.Printf("[behavior-tick] empty probe %d/%d (keeping sticky occupancy) for %s\n",
-					n, behaviorEmptyProbesToClear, esn)
-			}
+			NoteDeskEmpty()
 		}
 		if needID {
 			lastBehaviorNeedIdentity.Store(false)
@@ -236,8 +216,6 @@ func behaviorTickOnce(esn string) bool {
 
 	occupied := behaviorOccupiedNow()
 	_ = probed
-	fmt.Printf("[behavior-tick] tick %s occupied=%v need_id_was=%v face=%v\n",
-		esn, occupied, needID, facePayload != nil)
 	onCharger := sess.OnCharger()
 	if sess.LastRobotState() == nil {
 		onCharger = IsOnCharger()
