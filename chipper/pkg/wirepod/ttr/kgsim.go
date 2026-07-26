@@ -100,8 +100,11 @@ func removeSpecialCharacters(str string) string {
 	t := transform.Chain(norm.NFD, transform.RemoveFunc(isMn), norm.NFC)
 	result, _, _ := transform.String(t, str)
 
-	// Define the regular expression to match special characters
-	re := regexp.MustCompile(`[&^*#@]`)
+	// Define the regular expression to match special characters.
+	// NOTE: '@' is deliberately NOT in this class. It is handled further down
+	// by the "(a)" substitution so that email addresses and handles are spoken
+	// rather than collapsed into one run-on word.
+	re := regexp.MustCompile(`[&^*#]`)
 
 	// Replace special characters with an empty string
 	result = removeEmojis(re.ReplaceAllString(result, ""))
@@ -128,7 +131,58 @@ func removeSpecialCharacters(str string) string {
 	result = strings.ReplaceAll(result, "®", "(r)")
 	result = strings.ReplaceAll(result, "™", "(tm)")
 	result = strings.ReplaceAll(result, "@", "(a)")
+	return result
+}
+
+// endsWithQuestion reports whether an assembled response finishes on a question
+// to the user, tolerating a trailing closing quote or bracket.
+func endsWithQuestion(s string) bool {
+	t := strings.TrimSpace(s)
+	t = strings.TrimRight(t, "\"')")
+	return strings.HasSuffix(strings.TrimSpace(t), "?")
+}
+
+// needsVoiceRequestBackstop reports whether a conversation-mode response asked
+// the user something but never emitted newVoiceRequest.
+//
+// This case is a dead end the user cannot recover from: Vector asks, the
+// microphone never opens, and their answer goes nowhere. The prompt states the
+// pairing as a hard rule, but a model that ignores it should not be able to
+// strand the user, so the pairing is enforced here as well.
+//
+// Note this inspects the raw response text, which still contains the {{...}}
+// command literals - GetActionsFromString runs later, in the consumer loop.
+func needsVoiceRequestBackstop(full string, isKG bool) bool {
+	if !vars.APIConfig.Knowledge.CommandsEnable {
+		return false
+	}
+	if !isKG || !vars.APIConfig.Knowledge.SaveChat {
+		// Conversation mode is off; the prompt tells the model not to ask
+		// questions at all, and reopening the mic here would contradict that.
+		return false
+	}
+	if strings.Contains(full, "newVoiceRequest") {
+		return false
+	}
+	return endsWithQuestion(full)
+}
+
+// voiceRequestBackstopChunk is appended as its own chunk so the consumer loop
+// parses it into an ActionNewRequest exactly as if the model had emitted it.
+const voiceRequestBackstopChunk = "{{newVoiceRequest||now}}"
+
+// normalizeForSpeech applies substitutions that need more than one character of
+// context to match, and so cannot run on individual stream deltas.
+//
+// removeSpecialCharacters is called per delta, where a rule like " AI " almost
+// never matches: the provider streams "AI" as its own token, so the leading and
+// trailing spaces land in neighbouring deltas. This runs instead on whole
+// sentence chunks, once the chunker has assembled them.
+func normalizeForSpeech(str string) string {
+	result := str
 	result = strings.ReplaceAll(result, " AI ", " A. I. ")
+	result = strings.ReplaceAll(result, " AI.", " A. I.")
+	result = strings.ReplaceAll(result, " AI,", " A. I.,")
 	return result
 }
 
@@ -357,7 +411,6 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 					}
 					break
 				}
-				isDone = true
 				// if fullRespSlice != fullRespText, add that missing bit to fullRespSlice
 				newStr := fullRespSlice[0]
 				for i, str := range fullRespSlice {
@@ -369,8 +422,16 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 				if strings.TrimSpace(newStr) != strings.TrimSpace(fullfullRespText) {
 					logger.Println("LLM debug: there is content after the last punctuation mark")
 					extraBit := strings.TrimPrefix(fullRespText, newStr)
-					fullRespSlice = append(fullRespSlice, extraBit)
+					fullRespSlice = append(fullRespSlice, normalizeForSpeech(extraBit))
 				}
+				if needsVoiceRequestBackstop(fullfullRespText, isKG) {
+					logger.Println("LLM asked a question without newVoiceRequest; appending it so the mic reopens")
+					fullRespSlice = append(fullRespSlice, voiceRequestBackstopChunk)
+				}
+				// isDone is set only after every append above. Setting it earlier
+				// lets the consumer loop see an exhausted slice and break out
+				// before the trailing chunks land, dropping them silently.
+				isDone = true
 				if vars.APIConfig.Knowledge.SaveChat {
 					Remember(openai.ChatCompletionMessage{
 						Role:    openai.ChatMessageRoleUser,
@@ -415,14 +476,15 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 					sepStr = "!"
 				}
 				splitResp := strings.Split(strings.TrimSpace(fullRespText), sepStr)
-				fullRespSlice = append(fullRespSlice, strings.TrimSpace(splitResp[0])+sepStr)
+				chunk := normalizeForSpeech(strings.TrimSpace(splitResp[0]) + sepStr)
+				fullRespSlice = append(fullRespSlice, chunk)
 				fullRespText = splitResp[1]
 				select {
 				case successIntent <- true:
 				default:
 				}
 				select {
-				case speakReady <- strings.TrimSpace(splitResp[0]) + sepStr:
+				case speakReady <- chunk:
 				default:
 				}
 			}
