@@ -30,7 +30,9 @@ func Init() {
 func Println(a ...any) {
 	LogTray(a...)
 	if debugLogging {
-		fmt.Println(a...)
+		// Same stamp as LogTray/LogUI so chipper.log (stdout) is timed.
+		prefix := time.Now().Format("2006.01.02 15:04:05")
+		fmt.Println(append([]any{prefix}, a...)...)
 	}
 }
 

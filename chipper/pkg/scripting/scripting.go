@@ -16,6 +16,8 @@ import (
 	"github.com/fforchino/vector-go-sdk/pkg/vectorpb"
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
+	// Link robotsession so vars.RobotGetter is wired (session-backed GetRobot).
+	_ "github.com/kercre123/wire-pod/chipper/pkg/wirepod/robotsession"
 	lualibs "github.com/vadv/gopher-lua-libs"
 	lua "github.com/yuin/gopher-lua"
 )
@@ -56,6 +58,8 @@ type ExternalLuaRequest struct {
 	Script string `json:"script"`
 }
 
+// Bot holds Lua robot context. Robot is a shared session-backed SDK client
+// from vars.GetRobot / robotsession — do not Close it.
 type Bot struct {
 	ESN   string
 	Robot *vector.Vector
@@ -227,6 +231,7 @@ func MakeLuaState(esn string, validating bool) (*lua.LState, error) {
 	SetBControlFunctions(L)
 	ud := L.NewUserData()
 	if !validating {
+		// Shared robotsession client via vars.GetRobot; do not Close.
 		rob, err := vars.GetRobot(esn)
 		if err != nil {
 			return nil, err

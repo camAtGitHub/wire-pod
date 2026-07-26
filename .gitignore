@@ -41,3 +41,6 @@
 /whisper.cpp
 .DS_Store
 /chipper/openaiChats.json
+
+# Local vendored SDK / not for commit
+/chipper/third_party/
