@@ -23,10 +23,35 @@ import (
 // robotsession's long EventStream (StartStateStream + SubscribeState) — this
 // loop never calls vector.New or opens its own stream. Rising edges of the
 // relevant state bits trigger a short spoken phrase via SayText(esn, …).
-// Per-event cooldowns prevent spam. Face identity is never subscribed here
-// (AGENTS.md: no continuous robot_observed_face).
+// Per-event + global cooldowns prevent spam. Face identity is never subscribed
+// here (AGENTS.md: no continuous robot_observed_face).
+//
+// Cooldown env (process env; full install: supervisor merge_pod_conf_into_env
+// injects every pod.conf key into chipper, same path as VECTORAI_PORT):
+//   SENSOR_TTS_COOLDOWN_S        — per (esn, event) gap, default 120s
+//   SENSOR_TTS_GLOBAL_COOLDOWN_S — any sensor TTS for esn, default 60s
 
-const sensorCooldownDuration = 20 * time.Second
+// sensorCooldownDuration is the minimum gap between reactions for the same
+// (esn, event). From SENSOR_TTS_COOLDOWN_S (default 120).
+var sensorCooldownDuration = func() time.Duration {
+	s := os.Getenv("SENSOR_TTS_COOLDOWN_S")
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		n = 120
+	}
+	return time.Duration(n) * time.Second
+}()
+
+// sensorGlobalCooldownDuration is the minimum gap between any sensor TTS for
+// the same robot. From SENSOR_TTS_GLOBAL_COOLDOWN_S (default 60).
+var sensorGlobalCooldownDuration = func() time.Duration {
+	s := os.Getenv("SENSOR_TTS_GLOBAL_COOLDOWN_S")
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		n = 60
+	}
+	return time.Duration(n) * time.Second
+}()
 
 // vectorAIBase is the local vector-ai service's base URL, shared by every
 // chipper loop that calls it (sensor, ambient, greeting, face). The port
@@ -40,7 +65,9 @@ var vectorAIBase = func() string {
 	return "http://127.0.0.1:" + p
 }()
 
-var sensorCooldowns sync.Map // key: "<esn>:<event>", value: time.Time
+// sensorCooldowns: key "<esn>:<event>" or "<esn>:*" (global), value time.Time
+// of last accepted reaction. Checked/updated only in sensorOnCooldown.
+var sensorCooldowns sync.Map
 
 // onChargerFlag tracks whether Vector is docked - updated live from the
 // robotsession robot_state fan-out in runSensorReactionLoop.
@@ -132,14 +159,25 @@ var petPhrases = []string{
 	"Slightly less terrible than being picked up.",
 }
 
+// sensorOnCooldown is true if the per-event or global window is still active.
+// When both have expired, stamps esn:event and esn:* and returns false so the
+// caller may speak (rising-edge path only; no change to HTTP).
 func sensorOnCooldown(esn, event string) bool {
-	key := esn + ":" + event
-	if v, ok := sensorCooldowns.Load(key); ok {
-		if time.Since(v.(time.Time)) < sensorCooldownDuration {
+	now := time.Now()
+	eventKey := esn + ":" + event
+	globalKey := esn + ":*"
+	if v, ok := sensorCooldowns.Load(eventKey); ok {
+		if now.Sub(v.(time.Time)) < sensorCooldownDuration {
 			return true
 		}
 	}
-	sensorCooldowns.Store(key, time.Now())
+	if v, ok := sensorCooldowns.Load(globalKey); ok {
+		if now.Sub(v.(time.Time)) < sensorGlobalCooldownDuration {
+			return true
+		}
+	}
+	sensorCooldowns.Store(eventKey, now)
+	sensorCooldowns.Store(globalKey, now)
 	return false
 }
 
