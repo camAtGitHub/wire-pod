@@ -1,9 +1,11 @@
 package processreqs
 
 import (
+	"errors"
 	"fmt"
-	"time"
+	"io"
 	"strings"
+	"time"
 
 	"github.com/kercre123/wire-pod/chipper/pkg/logger"
 	"github.com/kercre123/wire-pod/chipper/pkg/vars"
@@ -11,6 +13,21 @@ import (
 	sr "github.com/kercre123/wire-pod/chipper/pkg/wirepod/speechrequest"
 	ttr "github.com/kercre123/wire-pod/chipper/pkg/wirepod/ttr"
 )
+
+// sendNoAudioIntent tells the robot there was no usable speech.
+// intent_system_noaudio must be sent with no parameters — the firmware logs
+// "unexpected params" and treats the intent oddly if error keys are attached.
+// EOF is the normal silent-timeout case (user triggered wake word, said nothing).
+func sendNoAudioIntent(req interface{}, device string, err error) {
+	if err != nil {
+		if errors.Is(err, io.EOF) || err.Error() == "EOF" {
+			logger.Println("Bot " + device + " stream ended (EOF) — no speech captured")
+		} else {
+			logger.Println("Bot " + device + " voice processing error: " + err.Error())
+		}
+	}
+	ttr.IntentPass(req, "intent_system_noaudio", "", map[string]string{}, false)
+}
 
 func (s *Server) ProcessIntentGraph(req *vtt.IntentGraphRequest) (*vtt.IntentGraphResponse, error) {
 	var successMatched bool
@@ -27,11 +44,11 @@ func (s *Server) ProcessIntentGraph(req *vtt.IntentGraphRequest) (*vtt.IntentGra
 		var err error
 		transcribedText, err = sttHandler(speechReq)
 		if err != nil {
-			ttr.IntentPass(req, "intent_system_noaudio", "voice processing error: "+err.Error(), map[string]string{"error": err.Error()}, true)
+			sendNoAudioIntent(req, speechReq.Device, err)
 			return nil, nil
 		}
 		if strings.TrimSpace(transcribedText) == "" {
-			ttr.IntentPass(req, "intent_system_noaudio", "", map[string]string{}, false)
+			sendNoAudioIntent(req, speechReq.Device, nil)
 			return nil, nil
 		}
 		successMatched = ttr.ProcessTextAll(req, transcribedText, vars.IntentList, speechReq.IsOpus)
@@ -61,7 +78,7 @@ func (s *Server) ProcessIntentGraph(req *vtt.IntentGraphRequest) (*vtt.IntentGra
 				return nil, nil
 			}
 			logger.Println(err)
-			ttr.IntentPass(req, "intent_system_noaudio", "voice processing error", map[string]string{"error": err.Error()}, true)
+			sendNoAudioIntent(req, speechReq.Device, err)
 			return nil, nil
 		}
 		ttr.ParamCheckerSlotsEnUS(req, intent, slots, speechReq.IsOpus, speechReq.Device)

@@ -261,7 +261,11 @@ func ModelIsSupported(cmd LLMCommand, model string) bool {
 // spending tokens on it is redundant, and banning '.' actively fought the
 // streaming chunker, which splits on '.' '?' '!' to decide when to speak.
 const sttAndTTSGuidance = "Your input comes from speech-to-text and may contain misheard words. " +
-	"Respond to the most likely intent rather than the literal transcript.\n\n" +
+	"Respond to the most likely intent rather than the literal transcript.\n" +
+	"IF your input is gibberish, music, foreign language, no audio or " +
+	"anything you cannot understand, say \"I didn't catch that\" and or " +
+	"say a cheeky (one-liner) joke. Do not try to guess what the user said.\n" +
+	"It's possible your microphone was accidently activated!\n\n" +
 	"Your reply is read aloud by a text-to-speech voice. Write plain spoken sentences and nothing " +
 	"else: no lists, no headings, no markdown, no emoji. Spell out numbers, units and abbreviations " +
 	"the way you would say them. End every sentence with normal punctuation, a full stop or question " +
@@ -270,8 +274,8 @@ const sttAndTTSGuidance = "Your input comes from speech-to-text and may contain 
 // commandFraming explains the mechanism once, with a single positive example.
 // The old version named the wrong format ("square brackets are not valid"),
 // which primes it, and threatened the model with a restart it cannot perform.
-const commandFraming = "You are running ON an Anki Vector robot and can act on the world through " +
-	"commands embedded in your reply.\n\n" +
+const commandFraming = "You are running ON a cheeky AI robot sitting on your users desk, " +
+	"you can interact with the world through commands embedded in your reply.\n\n" +
 	"The format is exactly two curly braces, the command name, two pipes, the parameter, two " +
 	"closing curly braces:\n\n{{commandName||parameter}}\n\n" +
 	"Only the commands and parameters listed below exist. If what you want to do is not on the " +
@@ -304,7 +308,11 @@ func CreatePrompt(origPrompt string, model string, isKG bool) string {
 			b.WriteString("\nParameter choices: ")
 			b.WriteString(cmd.ParamChoices)
 		}
-		if isKG && vars.APIConfig.Knowledge.SaveChat {
+		// Conversation mode follows Save Chat alone. Intent-graph (normal Hey
+		// Vector path) always passes isKG=false; requiring isKG kept multi-turn
+		// OFF even when Save Chat was ticked. isKG still controls anims /
+		// BehaviorControl timing elsewhere — only this NOTE uses SaveChat.
+		if vars.APIConfig.Knowledge.SaveChat {
 			b.WriteString("\n\nNOTE: Conversation mode is ON. If your reply ends with a question " +
 				"to the user, it must be followed by newVoiceRequest, or they have no way to " +
 				"answer you. If you are deliberately ending the conversation, do not ask a " +
@@ -732,9 +740,8 @@ func DoGetImage(msgs []openai.ChatCompletionMessage, param string, robot *vector
 					extraBit := strings.TrimPrefix(fullRespText, newStr)
 					fullRespSlice = append(fullRespSlice, normalizeForSpeech(extraBit))
 				}
-				// DoGetImage is only reached from a knowledge-graph turn, so isKG
-				// is true by construction here.
-				if needsVoiceRequestBackstop(fullfullRespText, true) {
+				// Same SaveChat-only gate as CreatePrompt (isKG no longer required).
+				if needsVoiceRequestBackstop(fullfullRespText) {
 					logger.Println("LLM asked a question without newVoiceRequest; appending it so the mic reopens")
 					fullRespSlice = append(fullRespSlice, voiceRequestBackstopChunk)
 				}

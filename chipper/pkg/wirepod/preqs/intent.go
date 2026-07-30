@@ -19,11 +19,12 @@ func (s *Server) ProcessIntent(req *vtt.IntentRequest) (*vtt.IntentResponse, err
 		var err error
 		transcribedText, err = sttHandler(speechReq)
 		if err != nil {
-			ttr.IntentPass(req, "intent_system_noaudio", "voice processing error: "+err.Error(), map[string]string{"error": err.Error()}, true)
+			// Same clean noaudio path as intent graph — no error params for firmware.
+			sendNoAudioIntent(req, speechReq.Device, err)
 			return nil, nil
 		}
 		if strings.TrimSpace(transcribedText) == "" {
-			ttr.IntentPass(req, "intent_system_noaudio", "", map[string]string{}, false)
+			sendNoAudioIntent(req, speechReq.Device, nil)
 			return nil, nil
 		}
 		successMatched = ttr.ProcessTextAll(req, transcribedText, vars.IntentList, speechReq.IsOpus)
@@ -36,7 +37,7 @@ func (s *Server) ProcessIntent(req *vtt.IntentRequest) (*vtt.IntentResponse, err
 				return nil, nil
 			}
 			logger.Println(err)
-			ttr.IntentPass(req, "intent_system_noaudio", "voice processing error", map[string]string{"error": err.Error()}, true)
+			sendNoAudioIntent(req, speechReq.Device, err)
 			return nil, nil
 		}
 		ttr.ParamCheckerSlotsEnUS(req, intent, slots, speechReq.IsOpus, speechReq.Device)

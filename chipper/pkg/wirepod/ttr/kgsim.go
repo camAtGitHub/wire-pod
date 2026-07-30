@@ -150,13 +150,17 @@ func endsWithQuestion(s string) bool {
 // pairing as a hard rule, but a model that ignores it should not be able to
 // strand the user, so the pairing is enforced here as well.
 //
+// Gate matches CreatePrompt: SaveChat alone (not isKG && SaveChat). Intent-graph
+// LLM always has isKG=false; requiring isKG left the backstop dead on the
+// normal Hey Vector path even when conversation mode was ON in the prompt.
+//
 // Note this inspects the raw response text, which still contains the {{...}}
 // command literals - GetActionsFromString runs later, in the consumer loop.
-func needsVoiceRequestBackstop(full string, isKG bool) bool {
+func needsVoiceRequestBackstop(full string) bool {
 	if !vars.APIConfig.Knowledge.CommandsEnable {
 		return false
 	}
-	if !isKG || !vars.APIConfig.Knowledge.SaveChat {
+	if !vars.APIConfig.Knowledge.SaveChat {
 		// Conversation mode is off; the prompt tells the model not to ask
 		// questions at all, and reopening the mic here would contradict that.
 		return false
@@ -424,7 +428,7 @@ func StreamingKGSim(req interface{}, esn string, transcribedText string, isKG bo
 					extraBit := strings.TrimPrefix(fullRespText, newStr)
 					fullRespSlice = append(fullRespSlice, normalizeForSpeech(extraBit))
 				}
-				if needsVoiceRequestBackstop(fullfullRespText, isKG) {
+				if needsVoiceRequestBackstop(fullfullRespText) {
 					logger.Println("LLM asked a question without newVoiceRequest; appending it so the mic reopens")
 					fullRespSlice = append(fullRespSlice, voiceRequestBackstopChunk)
 				}
